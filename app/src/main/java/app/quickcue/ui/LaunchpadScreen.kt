@@ -59,6 +59,14 @@ import app.quickcue.Export
 import app.quickcue.QuickCueApp
 import app.quickcue.data.Settings
 import app.quickcue.data.Vibe
+import androidx.compose.runtime.LaunchedEffect
+import kotlinx.coroutines.flow.first
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -73,6 +81,9 @@ fun LaunchpadScreen(
     onAboutMe: () -> Unit,
     onLive: (Long) -> Unit,
     onSummary: (Long) -> Unit,
+    /** True when the app was opened from its "Record now" shortcut: start right away. */
+    recordNow: Boolean = false,
+    onRecordNowHandled: () -> Unit = {},
 ) {
     val dao = app.db.dao()
     val context = LocalContext.current
@@ -89,12 +100,20 @@ fun LaunchpadScreen(
     val mode = settings.captureMode
     val needsGeminiKey = mode == CaptureMode.CHUNK && !settings.hasGeminiKey
 
+    // "Record now" skips the type and the brief. It always uses the microphone: desk audio,
+    // unless live captions is the chosen way of listening.
+    var quick by rememberSaveable { mutableStateOf(false) }
+    val quickMode = if (mode == CaptureMode.SPEECH) CaptureMode.SPEECH else CaptureMode.CHUNK
+
     fun begin(captureMode: String) {
+        if (starting) return
         starting = true
+        val asQuick = quick
+        quick = false
         app.scope.launch {
-            val id = app.engine.startSession(vibe, brief, captureMode)
+            val id = if (asQuick) app.engine.startSession(Vibe.AUTO, "", captureMode) else app.engine.startSession(vibe, brief, captureMode)
             app.listener.start(id, captureMode)
-            brief = ""
+            if (!asQuick) brief = ""
             starting = false
             onLive(id)
         }
@@ -102,15 +121,37 @@ fun LaunchpadScreen(
 
     val askPermissions = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
         // Notifications are optional; only the microphone decides whether listening can start.
-        if (app.listener.hasMicPermission()) begin(mode) else showMicDenied = true
+        if (app.listener.hasMicPermission()) begin(if (quick) quickMode else mode) else { quick = false; showMicDenied = true }
     }
 
-    fun requestThenBegin() {
+    fun requestThenBegin(captureMode: String = mode) {
         val wanted = buildList {
             add(Manifest.permission.RECORD_AUDIO)
             if (Build.VERSION.SDK_INT >= 33) add(Manifest.permission.POST_NOTIFICATIONS)
         }.filter { ContextCompat.checkSelfPermission(context, it) != PackageManager.PERMISSION_GRANTED }
-        if (wanted.isEmpty()) begin(mode) else askPermissions.launch(wanted.toTypedArray())
+        if (wanted.isEmpty()) begin(captureMode) else askPermissions.launch(wanted.toTypedArray())
+    }
+
+    /** One tap: no type, no brief, no questions. The only stops are things recording cannot work without. */
+    fun recordNowTapped(hasGeminiKey: Boolean, captureMode: String) {
+        if (captureMode == CaptureMode.CHUNK && !hasGeminiKey) {
+            Toast.makeText(context, "Add your Gemini API key first. It transcribes the recording.", Toast.LENGTH_LONG).show()
+            onSettings()
+            return
+        }
+        quick = true
+        requestThenBegin(captureMode)
+    }
+
+    // Opened from the app icon's "Record now" shortcut. Reads saved state directly, because the
+    // screen's own copies may not have loaded yet in the first moment after launch.
+    LaunchedEffect(recordNow) {
+        if (!recordNow) return@LaunchedEffect
+        onRecordNowHandled()
+        val running = dao.activeSession().first()
+        if (running != null) { onLive(running.id); return@LaunchedEffect }
+        val saved = app.prefs.settings.first()
+        recordNowTapped(saved.hasGeminiKey, if (saved.captureMode == CaptureMode.SPEECH) CaptureMode.SPEECH else CaptureMode.CHUNK)
     }
 
     val pickBrief = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -161,6 +202,24 @@ fun LaunchpadScreen(
                     }
                 }
 
+                if (active == null) {
+                    Button(
+                        enabled = !starting,
+                        onClick = { recordNowTapped(settings.hasGeminiKey, quickMode) },
+                        colors = ButtonDefaults.buttonColors(containerColor = signals.watch, contentColor = Color.White),
+                        modifier = Modifier.fillMaxWidth().height(64.dp),
+                    ) {
+                        Box(Modifier.size(14.dp).background(Color.White, CircleShape))
+                        Spacer(Modifier.width(12.dp))
+                        Text("Record now", style = MaterialTheme.typography.titleMedium)
+                    }
+                    Text(
+                        "One tap, no setup. QuickCue works out what kind of conversation it is as it goes. Or set one up below.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+
                 // Readiness strip: only shows what is still missing.
                 if (!settings.hasClaudeKey) {
                     ReadinessRow("Add your Claude API key", "Needed for live cues. Takes a minute.", signals.watch, onSettings)
@@ -173,21 +232,15 @@ fun LaunchpadScreen(
                 }
 
                 SectionCard(Modifier.fillMaxWidth()) {
-                    Text("Meeting vibe", style = MaterialTheme.typography.titleMedium)
+                    Text("Type", style = MaterialTheme.typography.titleMedium)
                     Spacer(Modifier.height(8.dp))
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Vibe.all.forEach { v ->
                             FilterChip(selected = vibe == v, onClick = { vibe = v }, label = { Text(Vibe.label(v)) })
                         }
                     }
-                    if (vibe == Vibe.PERSONAL) {
-                        Spacer(Modifier.height(8.dp))
-                        Text(
-                            "For casual conversations or thinking out loud. Cues become questions that move your thinking along, and the ledger keeps where you landed and your to-dos.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
+                    Spacer(Modifier.height(8.dp))
+                    Text(Vibe.blurb(vibe), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
 
                     Spacer(Modifier.height(20.dp))
                     Row(verticalAlignment = Alignment.CenterVertically) {

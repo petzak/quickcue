@@ -96,4 +96,18 @@ class StrategistTest {
         assertEquals("What I Promised", app.quickcue.data.LedgerCategory.label("MY_PROMISE", Vibe.PROJECT_DELIVERY))
         assertEquals("What I Promised", app.quickcue.data.LedgerCategory.label("MY_PROMISE"))
     }
+
+    @Test
+    fun meetingTypesHavePlainNamesAndTheirOwnGuidance() {
+        assertEquals(listOf("Project", "Team", "Group", "1:1", "Personal"), Vibe.all.map(Vibe::label))
+        assertEquals("Quick record", Vibe.label(Vibe.AUTO))
+        assertEquals("Exec Visibility", Vibe.label(Vibe.EXEC_VISIBILITY))          // older meetings keep their name
+        assertTrue(Vibe.all.all { Vibe.blurb(it).isNotBlank() })
+        assertTrue(Strategist.systemPrompt(null, Vibe.TEAM, "").contains("Meeting vibe: Team. This is a recurring team or department meeting"))
+        assertTrue(Strategist.systemPrompt(null, Vibe.GROUP, "").contains("the user mostly listens"))
+        assertTrue(Strategist.systemPrompt(null, Vibe.AUTO, "").contains("tapped Record now"))
+        assertTrue(app.quickcue.ai.Agent.reviewSystemPrompt(null, Vibe.AUTO, "").contains("work it out from the transcript"))
+        assertEquals("Key Takeaways", app.quickcue.data.LedgerCategory.label("DECISION", Vibe.GROUP))
+        assertEquals("Decisions Made", app.quickcue.data.LedgerCategory.label("DECISION", Vibe.AUTO))
+    }
 }

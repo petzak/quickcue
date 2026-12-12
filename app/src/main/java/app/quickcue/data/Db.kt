@@ -24,12 +24,31 @@ object Vibe {
     const val DYNAMIC_1ON1 = "DYNAMIC_1ON1"
     /** Not a work meeting: a casual conversation, or the user thinking out loud alone. */
     const val PERSONAL = "PERSONAL"
-    val all = listOf(EXEC_VISIBILITY, PROJECT_DELIVERY, DYNAMIC_1ON1, PERSONAL)
+    /** Status, department and touch-base meetings: how the team works, not one project. */
+    const val TEAM = "TEAM"
+    /** A training, all-hands or other large session where the user mostly listens. */
+    const val GROUP = "GROUP"
+    /** Started with "Record now": no type was picked, the AI works it out from what is said. */
+    const val AUTO = "AUTO"
+
+    /** The types offered when starting. EXEC_VISIBILITY is kept only so older meetings still read correctly. */
+    val all = listOf(PROJECT_DELIVERY, TEAM, GROUP, DYNAMIC_1ON1, PERSONAL)
     fun label(v: String) = when (v) {
         EXEC_VISIBILITY -> "Exec Visibility"
-        PROJECT_DELIVERY -> "Project Delivery"
+        PROJECT_DELIVERY -> "Project"
+        TEAM -> "Team"
+        GROUP -> "Group"
         PERSONAL -> "Personal"
-        else -> "Dynamic 1-on-1"
+        AUTO -> "Quick record"
+        else -> "1:1"
+    }
+    /** One line under the chips saying what the type is for. */
+    fun blurb(v: String) = when (v) {
+        PROJECT_DELIVERY -> "Work on a specific project: scope, owners, dates and what is blocked."
+        TEAM -> "Status, department and touch-base meetings: how the team works, not one project."
+        GROUP -> "Trainings, all-hands and large sessions where you mostly listen. Keeps takeaways and your to-dos."
+        PERSONAL -> "A note to self, thinking out loud, or a conversation outside work. Keeps where you landed and your to-dos."
+        else -> "You and one other person: what they really think and what they expect of you."
     }
 }
 
@@ -45,9 +64,9 @@ object LedgerCategory {
     val all = listOf(DECISION, MY_PROMISE, OTHERS_PROMISE)
     /** Section titles. A personal session has no meeting-room promises, so it gets plainer ones. */
     fun label(c: String, vibe: String = "") = when (c) {
-        DECISION -> if (vibe == Vibe.PERSONAL) "Where I Landed" else "Decisions Made"
-        MY_PROMISE -> if (vibe == Vibe.PERSONAL) "My To-Dos" else "What I Promised"
-        else -> if (vibe == Vibe.PERSONAL) "What Others Will Do" else "What Others Promised Me"
+        DECISION -> when (vibe) { Vibe.PERSONAL -> "Where I Landed"; Vibe.GROUP -> "Key Takeaways"; else -> "Decisions Made" }
+        MY_PROMISE -> if (vibe == Vibe.PERSONAL || vibe == Vibe.GROUP) "My To-Dos" else "What I Promised"
+        else -> when (vibe) { Vibe.PERSONAL -> "What Others Will Do"; Vibe.GROUP -> "What They Will Provide"; else -> "What Others Promised Me" }
     }
 }
 

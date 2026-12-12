@@ -161,6 +161,12 @@ object Strategist {
 
     internal fun vibeGuidance(vibe: String) = when (vibe) {
         Vibe.PERSONAL -> PERSONAL_GUIDANCE
+        Vibe.TEAM ->
+            "This is a recurring team or department meeting: status, touch base, how the team works, not one project. Favor questions that make clear what is expected of the user and their team, surface blockers and decisions that affect them, and catch action items handed out in passing without an owner or a date. Do not press for project-level detail nobody raised."
+        Vibe.GROUP ->
+            "This is a large session such as a training, all-hands or presentation, where the user mostly listens and rarely speaks. askNext: usually empty; offer at most one question, and only when something that matters to the user is unclear and worth asking the presenter. watchOut: only what affects the user directly, such as a deadline, a required action or a change to how they work. ledgerOperations: DECISION is a key takeaway or announcement the user will want to remember, MY_PROMISE is something the user now has to do as a result, OTHERS_PROMISE is something the presenters said they will provide or do."
+        Vibe.AUTO ->
+            "The user tapped Record now without saying what this is. Work it out from what is said and adapt: a project meeting (pin down scope, owners, dates), a team or status meeting (expectations, blockers, action items), a large session where the user mostly listens (key takeaways and their to-dos, almost no questions), a one-on-one (what the other person really thinks), or something personal: a casual conversation, or the user alone thinking out loud, where every line is theirs and the useful cue is a question that moves their thinking forward. Until it is clear which, keep cues few and safe. Outside work, drop the workplace framing above."
         Vibe.EXEC_VISIBILITY ->
             "Senior people are in the room. Favor questions that show the user's grasp of impact, tradeoffs and risk, and that get explicit decisions and owners on record."
         Vibe.PROJECT_DELIVERY ->
@@ -176,6 +182,14 @@ object Strategist {
             "watchOut: stay quiet unless something real comes up, such as a contradiction with what they said earlier, a decision resting on an unchecked assumption, or something being agreed to casually that they may regret. No office politics. " +
             "ledgerOperations: DECISION is a conclusion or decision the user reached, MY_PROMISE is something the user said they will do (a to-do), OTHERS_PROMISE is something another person said they will do. Capture ideas worth keeping as DECISION only once the user settles on them. " +
             "Work details in <about_me> (stakeholders, red lines) apply only if the talk turns to work."
+
+    /** A short note on the type for the chat and the speaker check, which do not need the full cue guidance. */
+    internal fun vibeNote(vibe: String) = when (vibe) {
+        Vibe.PERSONAL -> " This is not a work meeting: the user is in a casual conversation or thinking out loud alone, where every line is theirs (\"Me\")."
+        Vibe.AUTO -> " The user started recording without saying what kind of conversation this is; work it out from the transcript. If only one person is speaking, it is the user thinking out loud (\"Me\")."
+        Vibe.GROUP -> " This is a large session such as a training or all-hands, where the user mostly listens."
+        else -> ""
+    }
 
     fun aboutText(about: AboutMeProfile?): String {
         if (about == null) return ""

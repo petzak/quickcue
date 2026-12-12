@@ -77,7 +77,8 @@ class MeetingEngine(
     suspend fun startSession(vibe: String, brief: String, captureMode: String = "NOTES"): Long {
         clearBanner()
         val started = now()
-        val title = (if (vibe == Vibe.PERSONAL) "Personal" else "Meeting") + " · " + SimpleDateFormat("MMM d, h:mm a", Locale.getDefault()).format(Date(started))
+        val kind = when (vibe) { Vibe.PERSONAL -> "Personal"; Vibe.AUTO -> "Quick record"; else -> "Meeting" }
+        val title = "$kind · " + SimpleDateFormat("MMM d, h:mm a", Locale.getDefault()).format(Date(started))
         return dao.insertSession(
             MeetingSession(
                 title = title, vibe = vibe, briefMarkdown = brief.trim(),

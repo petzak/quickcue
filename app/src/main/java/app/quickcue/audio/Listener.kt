@@ -299,8 +299,11 @@ class Listener(
                             Strategist.aboutText(dao.aboutMeOnce()),
                             session?.briefMarkdown.orEmpty(),
                             if (corrections.isBlank()) "" else "Corrections from the user so far:\n$corrections",
-                            if (session?.vibe != Vibe.PERSONAL) "" else
-                                "This is a personal session, not a work meeting. The user may be alone, thinking out loud: a lone voice is the user, labeled Me.",
+                            when (session?.vibe) {
+                                Vibe.PERSONAL -> "This is a personal session, not a work meeting. The user may be alone, thinking out loud: a lone voice is the user, labeled Me."
+                                Vibe.AUTO -> "The user started recording without any setup. It may be a meeting, a conversation, or the user alone thinking out loud: a lone voice is the user, labeled Me."
+                                else -> ""
+                            },
                         ).filter { it.isNotBlank() }.joinToString("\n\n")
                         val voices = previous?.let { Piece(maxOf(it.from, it.to - CONTEXT_BYTES), it.to) }
                         val (newAudio, contextAudio) = withContext(io) {

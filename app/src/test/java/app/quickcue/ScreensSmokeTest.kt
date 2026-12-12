@@ -19,6 +19,7 @@ import app.quickcue.data.Vibe
 import app.quickcue.data.TranscriptSegment
 import app.quickcue.data.CaptureMode
 import com.github.takahirom.roborazzi.captureRoboImage
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import org.junit.Rule
 import org.junit.Test
@@ -92,7 +93,10 @@ class ScreensSmokeTest {
         waitFor("Start meeting")
         // Personal mode: for casual conversations or thinking out loud. No consent prompt anywhere on the way in.
         rule.onNodeWithText("Personal").performScrollTo().performClick()
-        waitFor("For casual conversations or thinking out loud")
+        waitFor("A note to self, thinking out loud")
+        rule.onNodeWithText("Team").assertExists()
+        rule.onNodeWithText("1:1").assertExists()
+        rule.onAllNodesWithText("Exec Visibility").assertCountEquals(0)
         shot("02e-launchpad-personal")
         rule.onNodeWithText("Start meeting").performScrollTo().performClick()
         waitFor("ASK THIS NEXT")
@@ -286,5 +290,43 @@ class ScreensSmokeTest {
         waitFor("Who owns the final go/no-go")
         rule.onNodeWithText("Chat").assertExists()                     // tabs share the top row when wide
         shot("10-live-cards-landscape")
+    }
+
+    @Test
+    @Config(qualifiers = "w412dp-h915dp-night-xxhdpi")
+    fun recordNowStartsWithoutAnyQuestions() {
+        // Live captions needs no Gemini key, so the whole one-tap path can run here.
+        runBlocking { app.prefs.setCaptureMode(CaptureMode.SPEECH) }
+        org.robolectric.Shadows.shadowOf(app).grantPermissions(android.Manifest.permission.RECORD_AUDIO, android.Manifest.permission.POST_NOTIFICATIONS)
+        waitFor("Record now")
+        shot("15-launchpad-record-now")
+        rule.onNodeWithText("Record now").performClick()
+        waitFor("ASK THIS NEXT")
+        val session = runBlocking { app.db.dao().activeSession().first() }!!
+        assert(session.vibe == Vibe.AUTO && session.title.startsWith("Quick record") && session.briefMarkdown.isEmpty()) { session }
+        assert(session.captureMode == CaptureMode.SPEECH) { session }
+        runBlocking { app.finishMeeting(session.id); app.prefs.setCaptureMode(CaptureMode.CHUNK) }
+    }
+
+    @Test
+    @Config(qualifiers = "w412dp-h915dp-night-xxhdpi")
+    fun recordNowWithoutAGeminiKeyGoesStraightToSettings() {
+        runBlocking { app.prefs.setCaptureMode(CaptureMode.CHUNK) }
+        waitFor("Record now")
+        rule.onNodeWithText("Record now").performClick()
+        waitFor("Test Gemini")
+        assert(runBlocking { app.db.dao().activeSession().first() } == null)
+    }
+
+    @Test
+    @Config(qualifiers = "w412dp-h915dp-night-xxhdpi")
+    fun theRecordNowShortcutOpensTheMeetingAlreadyRunning() {
+        val id = seedLiveMeeting()
+        rule.activityRule.scenario.onActivity {
+            it.onNewIntent(android.content.Intent(MainActivity.ACTION_RECORD_NOW))
+        }
+        // No second meeting is started; the running one comes to the front.
+        waitFor("Who owns the final go/no-go")
+        assert(runBlocking { app.db.dao().activeSession().first() }!!.id == id)
     }
 }

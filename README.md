@@ -22,6 +22,9 @@ Plan: `docs/quickcue_implementation_plan.md`.
   email and share from the summary. Database schema 2 (migration from 1 is tested).
 - **0.3.1:** Personal mode for casual conversations or thinking out loud; the recording-consent
   prompt is removed at the owner's request (single-user app, one-party-consent state).
+- **0.3.2:** meeting types renamed to Project, Team, Group, 1:1 and Personal; a "Record now" button
+  and app-icon shortcut that start recording with no type or brief and let the AI work out the
+  kind of conversation.
 - **Milestone 3:** vault with playback, search and file export; whole-recording re-transcription
   after the meeting; more transcription and AI providers.
 

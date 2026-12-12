@@ -1,3 +1,5 @@
 <resources>
     <string name="app_name">QuickCue</string>
+    <string name="shortcut_record_now">Record now</string>
+    <string name="shortcut_record_now_long">Record now, no setup</string>
 </resources>

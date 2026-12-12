@@ -1,5 +1,6 @@
 package app.quickcue
 
+import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
@@ -12,6 +13,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.toMutableStateList
@@ -29,9 +31,23 @@ import app.quickcue.ui.SummaryScreen
 import app.quickcue.ui.isDark
 
 class MainActivity : ComponentActivity() {
+    companion object {
+        const val ACTION_RECORD_NOW = "app.quickcue.RECORD_NOW"
+    }
+
+    /** Set when the app is opened from the "Record now" shortcut on its icon. */
+    private val recordNow = mutableStateOf(false)
+
+    public override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        if (intent.action == ACTION_RECORD_NOW) recordNow.value = true
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val app = application as QuickCueApp
+        // Only on a fresh start: after a rotation the same intent is still attached to the activity.
+        if (savedInstanceState == null && intent?.action == ACTION_RECORD_NOW) recordNow.value = true
         setContent {
             val settings by app.prefs.settings.collectAsStateWithLifecycle(initialValue = Settings())
             val dark = isDark(settings.themeMode)
@@ -50,6 +66,13 @@ class MainActivity : ComponentActivity() {
                     val route = stack.last()
                     fun go(r: String) { stack.add(r) }
                     fun back() { if (stack.size > 1) stack.removeAt(stack.lastIndex) }
+
+                    // "Record now" from the shortcut: a meeting on screen simply stays; anything else
+                    // goes to the start screen, which begins recording.
+                    if (recordNow.value) {
+                        if (route.startsWith("live/")) recordNow.value = false
+                        else if (route != "launchpad") { stack.clear(); stack.add("launchpad") }
+                    }
 
                     // The live screen handles Back itself (it asks before ending a meeting).
                     BackHandler(enabled = stack.size > 1 && !route.startsWith("live/")) { back() }
@@ -80,6 +103,8 @@ class MainActivity : ComponentActivity() {
                             onAboutMe = { go("about") },
                             onLive = { id -> go("live/$id") },
                             onSummary = { id -> go("summary/$id") },
+                            recordNow = recordNow.value,
+                            onRecordNowHandled = { recordNow.value = false },
                         )
                     }
                 }
