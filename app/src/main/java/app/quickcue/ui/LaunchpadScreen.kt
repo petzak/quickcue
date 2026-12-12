@@ -85,7 +85,6 @@ fun LaunchpadScreen(
     var vibe by rememberSaveable { mutableStateOf(Vibe.PROJECT_DELIVERY) }
     var brief by rememberSaveable { mutableStateOf("") }
     var starting by rememberSaveable { mutableStateOf(false) }
-    var showConsent by rememberSaveable { mutableStateOf(false) }
     var showMicDenied by rememberSaveable { mutableStateOf(false) }
     val mode = settings.captureMode
     val needsGeminiKey = mode == CaptureMode.CHUNK && !settings.hasGeminiKey
@@ -181,6 +180,14 @@ fun LaunchpadScreen(
                             FilterChip(selected = vibe == v, onClick = { vibe = v }, label = { Text(Vibe.label(v)) })
                         }
                     }
+                    if (vibe == Vibe.PERSONAL) {
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            "For casual conversations or thinking out loud. Cues become questions that move your thinking along, and the ledger keeps where you landed and your to-dos.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
 
                     Spacer(Modifier.height(20.dp))
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -191,7 +198,12 @@ fun LaunchpadScreen(
                     OutlinedTextField(
                         value = brief,
                         onValueChange = { brief = it },
-                        placeholder = { Text("Optional. Paste the agenda and what you want out of it. Add a line like \"Attendees: Dana, Sam\" to get their names as one-tap speaker labels.") },
+                        placeholder = {
+                            Text(
+                                if (vibe == Vibe.PERSONAL) "Optional. What's on your mind, or who you're talking with and what you want out of it."
+                                else "Optional. Paste the agenda and what you want out of it. Add a line like \"Attendees: Dana, Sam\" to get their names as one-tap speaker labels."
+                            )
+                        },
                         modifier = Modifier.fillMaxWidth().heightIn(min = 120.dp, max = 260.dp),
                     )
 
@@ -228,7 +240,6 @@ fun LaunchpadScreen(
                             when {
                                 needsGeminiKey -> onSettings()
                                 mode == CaptureMode.NOTES -> begin(mode)
-                                !settings.consentAcknowledged -> showConsent = true
                                 else -> requestThenBegin()
                             }
                         },
@@ -276,17 +287,6 @@ fun LaunchpadScreen(
         }
     }
 
-    if (showConsent) {
-        ConsentDialog(
-            recording = mode == CaptureMode.CHUNK,
-            onAccept = {
-                showConsent = false
-                app.scope.launch { app.prefs.setConsentAcknowledged() }
-                requestThenBegin()
-            },
-            onDismiss = { showConsent = false },
-        )
-    }
     if (showMicDenied) {
         AlertDialog(
             onDismissRequest = { showMicDenied = false },
@@ -306,23 +306,6 @@ fun LaunchpadScreen(
             },
         )
     }
-}
-
-@Composable
-private fun ConsentDialog(recording: Boolean, onAccept: () -> Unit, onDismiss: () -> Unit) {
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("Before you listen in") },
-        text = {
-            Text(
-                (if (recording) "QuickCue is about to record this meeting on your phone. " else "QuickCue is about to transcribe this meeting. ") +
-                    "Many places and workplaces require everyone's consent before a conversation is recorded or transcribed. " +
-                    "Make sure you're allowed to, and tell people when you should."
-            )
-        },
-        confirmButton = { Button(onClick = onAccept) { Text("I understand") } },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
-    )
 }
 
 @Composable

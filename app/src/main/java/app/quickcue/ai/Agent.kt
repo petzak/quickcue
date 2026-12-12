@@ -70,7 +70,7 @@ object Agent {
         lines.joinToString("\n") { "[${it.id}]${if (it.speakerLocked) "\u2713" else ""} ${it.text}" }
 
     private fun background(about: AboutMeProfile?, vibe: String, brief: String) = buildString {
-        appendLine("Meeting vibe: ${Vibe.label(vibe)}.")
+        appendLine("Meeting vibe: ${Vibe.label(vibe)}.${if (vibe == Vibe.PERSONAL) " This is not a work meeting: the user is in a casual conversation or thinking out loud alone, where every line is theirs (\"Me\")." else ""}")
         appendLine("<about_me>")
         appendLine(Strategist.aboutText(about).ifBlank { "(not provided)" })
         appendLine("</about_me>")

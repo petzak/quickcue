@@ -15,6 +15,7 @@ import app.quickcue.data.SessionStatus
 import app.quickcue.data.SignalItem
 import app.quickcue.data.SignalType
 import app.quickcue.data.TranscriptSegment
+import app.quickcue.data.Vibe
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -76,7 +77,7 @@ class MeetingEngine(
     suspend fun startSession(vibe: String, brief: String, captureMode: String = "NOTES"): Long {
         clearBanner()
         val started = now()
-        val title = "Meeting · " + SimpleDateFormat("MMM d, h:mm a", Locale.getDefault()).format(Date(started))
+        val title = (if (vibe == Vibe.PERSONAL) "Personal" else "Meeting") + " · " + SimpleDateFormat("MMM d, h:mm a", Locale.getDefault()).format(Date(started))
         return dao.insertSession(
             MeetingSession(
                 title = title, vibe = vibe, briefMarkdown = brief.trim(),

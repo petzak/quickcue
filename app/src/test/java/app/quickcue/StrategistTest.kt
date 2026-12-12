@@ -11,6 +11,8 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
+import org.junit.Assert.assertFalse
+import app.quickcue.data.Vibe
 import org.junit.Test
 
 class StrategistTest {
@@ -80,5 +82,18 @@ class StrategistTest {
         assertTrue(msg.contains("earlier parts omitted"))
         assertEquals(Strategist.CONTEXT_TAIL_CHARS, msg.count { it == '§' })
         assertEquals(30_000, msg.count { it == '¤' })
+    }
+
+    @Test
+    fun personalModeDropsTheWorkFramingAndRelabelsTheLedger() {
+        val prompt = Strategist.systemPrompt(null, Vibe.PERSONAL, "")
+        assertTrue(prompt.contains("Meeting vibe: Personal. This is NOT a work meeting"))
+        assertTrue(prompt.contains("thinking out loud"))
+        assertFalse(Strategist.systemPrompt(null, Vibe.PROJECT_DELIVERY, "").contains("NOT a work meeting"))
+        assertTrue(app.quickcue.ai.Agent.chatSystemPrompt(null, Vibe.PERSONAL, "").contains("This is not a work meeting"))
+        assertTrue(Vibe.all.contains(Vibe.PERSONAL))
+        assertEquals("My To-Dos", app.quickcue.data.LedgerCategory.label("MY_PROMISE", Vibe.PERSONAL))
+        assertEquals("What I Promised", app.quickcue.data.LedgerCategory.label("MY_PROMISE", Vibe.PROJECT_DELIVERY))
+        assertEquals("What I Promised", app.quickcue.data.LedgerCategory.label("MY_PROMISE"))
     }
 }

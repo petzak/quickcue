@@ -90,6 +90,10 @@ class ScreensSmokeTest {
         waitFor("Start listening")
         rule.onNodeWithText("Typed notes").performScrollTo().performClick()
         waitFor("Start meeting")
+        // Personal mode: for casual conversations or thinking out loud. No consent prompt anywhere on the way in.
+        rule.onNodeWithText("Personal").performScrollTo().performClick()
+        waitFor("For casual conversations or thinking out loud")
+        shot("02e-launchpad-personal")
         rule.onNodeWithText("Start meeting").performScrollTo().performClick()
         waitFor("ASK THIS NEXT")
         rule.onNodeWithText("All clear").assertExists()
@@ -112,6 +116,7 @@ class ScreensSmokeTest {
         }
         waitFor("Add your Claude API key in Settings")
         shot("05-live-missing-key-banner")
+        assert(runBlocking { app.db.dao().sessionOnce(1) }!!.let { it.vibe == Vibe.PERSONAL && it.title.startsWith("Personal") })
 
         // The chat page explains itself when empty, and a message with no key fails without losing anything.
         rule.onNodeWithText("Chat").performClick()

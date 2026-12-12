@@ -159,7 +159,8 @@ object Strategist {
         append("</meeting_brief>")
     }
 
-    private fun vibeGuidance(vibe: String) = when (vibe) {
+    internal fun vibeGuidance(vibe: String) = when (vibe) {
+        Vibe.PERSONAL -> PERSONAL_GUIDANCE
         Vibe.EXEC_VISIBILITY ->
             "Senior people are in the room. Favor questions that show the user's grasp of impact, tradeoffs and risk, and that get explicit decisions and owners on record."
         Vibe.PROJECT_DELIVERY ->
@@ -167,6 +168,14 @@ object Strategist {
         else ->
             "This is a one-on-one. Favor questions that surface what the other person really thinks, clarify expectations of the user, and advance the user's personal goals."
     }
+
+    /** Replaces the work-meeting framing of the prompts above it for a personal session. */
+    private const val PERSONAL_GUIDANCE =
+        "This is NOT a work meeting, so drop the workplace framing above. The user is either in a casual conversation (a friend, family, an appointment, a call) or alone, thinking out loud; a transcript with only \"Me\" lines is the user thinking out loud. " +
+            "askNext: when they are thinking out loud, offer the one or two questions that would move their thinking forward (what they are assuming, what would change their mind, what the next concrete step is). In a conversation, offer questions worth asking the other person, curious and natural, never interrogating. " +
+            "watchOut: stay quiet unless something real comes up, such as a contradiction with what they said earlier, a decision resting on an unchecked assumption, or something being agreed to casually that they may regret. No office politics. " +
+            "ledgerOperations: DECISION is a conclusion or decision the user reached, MY_PROMISE is something the user said they will do (a to-do), OTHERS_PROMISE is something another person said they will do. Capture ideas worth keeping as DECISION only once the user settles on them. " +
+            "Work details in <about_me> (stakeholders, red lines) apply only if the talk turns to work."
 
     fun aboutText(about: AboutMeProfile?): String {
         if (about == null) return ""

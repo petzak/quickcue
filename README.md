@@ -20,6 +20,8 @@ Plan: `docs/quickcue_implementation_plan.md`.
   notes to self, applies corrections and skips questions; Finish waits for the last audio to be
   transcribed and catches up faster when behind; smart stop after long silence or a time limit;
   email and share from the summary. Database schema 2 (migration from 1 is tested).
+- **0.3.1:** Personal mode for casual conversations or thinking out loud; the recording-consent
+  prompt is removed at the owner's request (single-user app, one-party-consent state).
 - **Milestone 3:** vault with playback, search and file export; whole-recording re-transcription
   after the meeting; more transcription and AI providers.
 

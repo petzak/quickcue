@@ -53,7 +53,6 @@ data class Settings(
     val captureMode: String = CaptureMode.CHUNK,
     /** Target length of each audio piece sent for transcription. */
     val chunkSeconds: Int = 25,
-    val consentAcknowledged: Boolean = false,
     /** "SYSTEM", "DARK" or "LIGHT". */
     val themeMode: String = "SYSTEM",
     val xlText: Boolean = false,
@@ -114,7 +113,6 @@ class Prefs(private val context: Context, private val vault: KeyVault = KeyVault
     private val geminiThinking = stringPreferencesKey("gemini_thinking")
     private val captureMode = stringPreferencesKey("capture_mode")
     private val chunkSeconds = intPreferencesKey("chunk_seconds")
-    private val consentAck = booleanPreferencesKey("consent_ack")
     private val themeMode = stringPreferencesKey("theme_mode")
     private val xlText = booleanPreferencesKey("xl_text")
     private val keepScreenOn = booleanPreferencesKey("keep_screen_on")
@@ -131,7 +129,6 @@ class Prefs(private val context: Context, private val vault: KeyVault = KeyVault
             geminiThinking = p[geminiThinking] ?: "medium",
             captureMode = p[captureMode] ?: CaptureMode.CHUNK,
             chunkSeconds = p[chunkSeconds] ?: 25,
-            consentAcknowledged = p[consentAck] ?: false,
             themeMode = p[themeMode] ?: "SYSTEM",
             xlText = p[xlText] ?: false,
             keepScreenOn = p[keepScreenOn] ?: true,
@@ -165,7 +162,6 @@ class Prefs(private val context: Context, private val vault: KeyVault = KeyVault
     suspend fun setGeminiThinking(level: String) = context.dataStore.edit { it[geminiThinking] = level }
     suspend fun setCaptureMode(mode: String) = context.dataStore.edit { it[captureMode] = mode }
     suspend fun setChunkSeconds(seconds: Int) = context.dataStore.edit { it[chunkSeconds] = seconds }
-    suspend fun setConsentAcknowledged() = context.dataStore.edit { it[consentAck] = true }
     suspend fun setClaudeModel(model: String) = context.dataStore.edit { it[claudeModel] = model.trim() }
     suspend fun setThemeMode(mode: String) = context.dataStore.edit { it[themeMode] = mode }
     suspend fun setXlText(on: Boolean) = context.dataStore.edit { it[xlText] = on }

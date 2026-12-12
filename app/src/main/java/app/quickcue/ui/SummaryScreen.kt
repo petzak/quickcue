@@ -158,7 +158,7 @@ fun SummaryScreen(app: QuickCueApp, sessionId: Long, onBack: () -> Unit) {
                     val items = ledger.filter { it.category == cat }
                     if (items.isNotEmpty()) {
                         SectionCard(Modifier.fillMaxWidth()) {
-                            Text(LedgerCategory.label(cat), style = MaterialTheme.typography.titleMedium, color = LocalSignals.current.truth)
+                            Text(LedgerCategory.label(cat, session?.vibe.orEmpty()), style = MaterialTheme.typography.titleMedium, color = LocalSignals.current.truth)
                             items.forEach { item ->
                                 Row(
                                     Modifier.fillMaxWidth().clickable { editing = item }.heightIn(min = 48.dp).padding(vertical = 4.dp),

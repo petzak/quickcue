@@ -16,6 +16,7 @@ import app.quickcue.ai.Unclear
 import app.quickcue.ai.Transcriber
 import app.quickcue.data.CaptureMode
 import app.quickcue.data.QuickCueDao
+import app.quickcue.data.Vibe
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -298,6 +299,8 @@ class Listener(
                             Strategist.aboutText(dao.aboutMeOnce()),
                             session?.briefMarkdown.orEmpty(),
                             if (corrections.isBlank()) "" else "Corrections from the user so far:\n$corrections",
+                            if (session?.vibe != Vibe.PERSONAL) "" else
+                                "This is a personal session, not a work meeting. The user may be alone, thinking out loud: a lone voice is the user, labeled Me.",
                         ).filter { it.isNotBlank() }.joinToString("\n\n")
                         val voices = previous?.let { Piece(maxOf(it.from, it.to - CONTEXT_BYTES), it.to) }
                         val (newAudio, contextAudio) = withContext(io) {

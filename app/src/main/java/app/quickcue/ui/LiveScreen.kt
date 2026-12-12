@@ -299,7 +299,7 @@ fun LiveScreen(
                         val watchCard: @Composable () -> Unit = {
                             WatchCard(alerts, text) { app.scope.launch { dao.dismissSignal(it.id) } }
                         }
-                        val truthCard: @Composable () -> Unit = { TruthCard(ledger, text) { editing = it } }
+                        val truthCard: @Composable () -> Unit = { TruthCard(ledger, text, session?.vibe.orEmpty()) { editing = it } }
 
                         BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
                             if (maxWidth >= 600.dp) {
@@ -676,7 +676,7 @@ private fun WatchCard(alerts: List<SignalItem>, text: CueText, onDismiss: (Signa
 }
 
 @Composable
-private fun TruthCard(ledger: List<LiveTruthItem>, text: CueText, onEdit: (LiveTruthItem) -> Unit) {
+private fun TruthCard(ledger: List<LiveTruthItem>, text: CueText, vibe: String, onEdit: (LiveTruthItem) -> Unit) {
     val accent = LocalSignals.current.truth
     CueCard {
         CardLabel("LIVE TRUTH", accent)
@@ -692,7 +692,7 @@ private fun TruthCard(ledger: List<LiveTruthItem>, text: CueText, onEdit: (LiveT
             val items = ledger.filter { it.category == cat }
             if (items.isNotEmpty()) {
                 Spacer(Modifier.height(14.dp))
-                Text(LedgerCategory.label(cat).uppercase(), style = MonoLabel, color = LocalSignals.current.muted)
+                Text(LedgerCategory.label(cat, vibe).uppercase(), style = MonoLabel, color = LocalSignals.current.muted)
                 items.forEach { LedgerRow(it, text, onEdit) }
             }
         }

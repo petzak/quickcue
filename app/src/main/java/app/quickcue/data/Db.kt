@@ -22,10 +22,13 @@ object Vibe {
     const val EXEC_VISIBILITY = "EXEC_VISIBILITY"
     const val PROJECT_DELIVERY = "PROJECT_DELIVERY"
     const val DYNAMIC_1ON1 = "DYNAMIC_1ON1"
-    val all = listOf(EXEC_VISIBILITY, PROJECT_DELIVERY, DYNAMIC_1ON1)
+    /** Not a work meeting: a casual conversation, or the user thinking out loud alone. */
+    const val PERSONAL = "PERSONAL"
+    val all = listOf(EXEC_VISIBILITY, PROJECT_DELIVERY, DYNAMIC_1ON1, PERSONAL)
     fun label(v: String) = when (v) {
         EXEC_VISIBILITY -> "Exec Visibility"
         PROJECT_DELIVERY -> "Project Delivery"
+        PERSONAL -> "Personal"
         else -> "Dynamic 1-on-1"
     }
 }
@@ -40,10 +43,11 @@ object LedgerCategory {
     const val MY_PROMISE = "MY_PROMISE"
     const val OTHERS_PROMISE = "OTHERS_PROMISE"
     val all = listOf(DECISION, MY_PROMISE, OTHERS_PROMISE)
-    fun label(c: String) = when (c) {
-        DECISION -> "Decisions Made"
-        MY_PROMISE -> "What I Promised"
-        else -> "What Others Promised Me"
+    /** Section titles. A personal session has no meeting-room promises, so it gets plainer ones. */
+    fun label(c: String, vibe: String = "") = when (c) {
+        DECISION -> if (vibe == Vibe.PERSONAL) "Where I Landed" else "Decisions Made"
+        MY_PROMISE -> if (vibe == Vibe.PERSONAL) "My To-Dos" else "What I Promised"
+        else -> if (vibe == Vibe.PERSONAL) "What Others Will Do" else "What Others Promised Me"
     }
 }
 

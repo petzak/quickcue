@@ -39,7 +39,7 @@ object Export {
             val items = ledger.filter { it.category == cat }
             if (items.isEmpty()) continue
             appendLine()
-            appendLine("## ${LedgerCategory.label(cat)}")
+            appendLine("## ${LedgerCategory.label(cat, session.vibe)}")
             appendLine()
             items.forEach {
                 append(if (cat == LedgerCategory.DECISION) "- " else if (it.isCompleted) "- [x] " else "- [ ] ")
