@@ -1,5 +1,5 @@
 <resources>
     <string name="app_name">QuickCue</string>
-    <string name="shortcut_record_now">Record now</string>
-    <string name="shortcut_record_now_long">Record now, no setup</string>
+    <string name="shortcut_record_now">Quick start</string>
+    <string name="shortcut_record_now_long">Quick start listening</string>
 </resources>

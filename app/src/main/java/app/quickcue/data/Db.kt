@@ -28,22 +28,23 @@ object Vibe {
     const val TEAM = "TEAM"
     /** A training, all-hands or other large session where the user mostly listens. */
     const val GROUP = "GROUP"
-    /** Started with "Record now": no type was picked, the AI works it out from what is said. */
+    /** No type picked, which is the default and what Quick start uses: the AI works it out from what is said. */
     const val AUTO = "AUTO"
 
     /** The types offered when starting. EXEC_VISIBILITY is kept only so older meetings still read correctly. */
-    val all = listOf(PROJECT_DELIVERY, TEAM, GROUP, DYNAMIC_1ON1, PERSONAL)
+    val all = listOf(AUTO, PROJECT_DELIVERY, TEAM, GROUP, DYNAMIC_1ON1, PERSONAL)
     fun label(v: String) = when (v) {
         EXEC_VISIBILITY -> "Exec Visibility"
         PROJECT_DELIVERY -> "Project"
         TEAM -> "Team"
         GROUP -> "Group"
         PERSONAL -> "Personal"
-        AUTO -> "Quick record"
+        AUTO -> "Auto"
         else -> "1:1"
     }
     /** One line under the chips saying what the type is for. */
     fun blurb(v: String) = when (v) {
+        AUTO -> "No need to choose. QuickCue works out what kind of conversation it is as it goes."
         PROJECT_DELIVERY -> "Work on a specific project: scope, owners, dates and what is blocked."
         TEAM -> "Status, department and touch-base meetings: how the team works, not one project."
         GROUP -> "Trainings, all-hands and large sessions where you mostly listen. Keeps takeaways and your to-dos."

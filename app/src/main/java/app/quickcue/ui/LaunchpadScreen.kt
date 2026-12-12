@@ -93,27 +93,26 @@ fun LaunchpadScreen(
     val active by dao.activeSession().collectAsStateWithLifecycle(initialValue = null)
     val recent by dao.recentSessions(10).collectAsStateWithLifecycle(initialValue = emptyList())
 
-    var vibe by rememberSaveable { mutableStateOf(Vibe.PROJECT_DELIVERY) }
+    var vibe by rememberSaveable { mutableStateOf(Vibe.AUTO) }
     var brief by rememberSaveable { mutableStateOf("") }
     var starting by rememberSaveable { mutableStateOf(false) }
     var showMicDenied by rememberSaveable { mutableStateOf(false) }
     val mode = settings.captureMode
     val needsGeminiKey = mode == CaptureMode.CHUNK && !settings.hasGeminiKey
 
-    // "Record now" skips the type and the brief. It always uses the microphone: desk audio,
-    // unless live captions is the chosen way of listening.
-    var quick by rememberSaveable { mutableStateOf(false) }
+    // Quick start is the same start as the main button, reachable without scrolling. It always
+    // uses the microphone: desk audio, unless live captions is the chosen way of listening.
     val quickMode = if (mode == CaptureMode.SPEECH) CaptureMode.SPEECH else CaptureMode.CHUNK
+    /** The way of listening a permission request is waiting to start with. */
+    var pendingMode by rememberSaveable { mutableStateOf(mode) }
 
     fun begin(captureMode: String) {
         if (starting) return
         starting = true
-        val asQuick = quick
-        quick = false
         app.scope.launch {
-            val id = if (asQuick) app.engine.startSession(Vibe.AUTO, "", captureMode) else app.engine.startSession(vibe, brief, captureMode)
+            val id = app.engine.startSession(vibe, brief, captureMode)
             app.listener.start(id, captureMode)
-            if (!asQuick) brief = ""
+            brief = ""
             starting = false
             onLive(id)
         }
@@ -121,7 +120,7 @@ fun LaunchpadScreen(
 
     val askPermissions = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
         // Notifications are optional; only the microphone decides whether listening can start.
-        if (app.listener.hasMicPermission()) begin(if (quick) quickMode else mode) else { quick = false; showMicDenied = true }
+        if (app.listener.hasMicPermission()) begin(pendingMode) else showMicDenied = true
     }
 
     fun requestThenBegin(captureMode: String = mode) {
@@ -129,17 +128,17 @@ fun LaunchpadScreen(
             add(Manifest.permission.RECORD_AUDIO)
             if (Build.VERSION.SDK_INT >= 33) add(Manifest.permission.POST_NOTIFICATIONS)
         }.filter { ContextCompat.checkSelfPermission(context, it) != PackageManager.PERMISSION_GRANTED }
+        pendingMode = captureMode
         if (wanted.isEmpty()) begin(captureMode) else askPermissions.launch(wanted.toTypedArray())
     }
 
-    /** One tap: no type, no brief, no questions. The only stops are things recording cannot work without. */
+    /** One tap, no questions. The only stops are things recording cannot work without. */
     fun recordNowTapped(hasGeminiKey: Boolean, captureMode: String) {
         if (captureMode == CaptureMode.CHUNK && !hasGeminiKey) {
             Toast.makeText(context, "Add your Gemini API key first. It transcribes the recording.", Toast.LENGTH_LONG).show()
             onSettings()
             return
         }
-        quick = true
         requestThenBegin(captureMode)
     }
 
@@ -168,6 +167,14 @@ fun LaunchpadScreen(
             TopAppBar(
                 title = { Text("QuickCue", style = MaterialTheme.typography.headlineMedium) },
                 actions = {
+                    // A quiet shortcut to the Start button at the bottom: same start, no scrolling.
+                    if (active == null) {
+                        TextButton(enabled = !starting, onClick = { recordNowTapped(settings.hasGeminiKey, quickMode) }) {
+                            Box(Modifier.size(8.dp).background(signals.watch, CircleShape))
+                            Spacer(Modifier.width(8.dp))
+                            Text("Quick start")
+                        }
+                    }
                     IconButton(onClick = onSettings) { Icon(Icons.Filled.Settings, contentDescription = "Settings") }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
@@ -200,24 +207,6 @@ fun LaunchpadScreen(
                             Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null)
                         }
                     }
-                }
-
-                if (active == null) {
-                    Button(
-                        enabled = !starting,
-                        onClick = { recordNowTapped(settings.hasGeminiKey, quickMode) },
-                        colors = ButtonDefaults.buttonColors(containerColor = signals.watch, contentColor = Color.White),
-                        modifier = Modifier.fillMaxWidth().height(64.dp),
-                    ) {
-                        Box(Modifier.size(14.dp).background(Color.White, CircleShape))
-                        Spacer(Modifier.width(12.dp))
-                        Text("Record now", style = MaterialTheme.typography.titleMedium)
-                    }
-                    Text(
-                        "One tap, no setup. QuickCue works out what kind of conversation it is as it goes. Or set one up below.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
                 }
 
                 // Readiness strip: only shows what is still missing.

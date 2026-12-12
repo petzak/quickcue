@@ -294,33 +294,34 @@ class ScreensSmokeTest {
 
     @Test
     @Config(qualifiers = "w412dp-h915dp-night-xxhdpi")
-    fun recordNowStartsWithoutAnyQuestions() {
+    fun quickStartBeginsWithoutAnyQuestions() {
         // Live captions needs no Gemini key, so the whole one-tap path can run here.
         runBlocking { app.prefs.setCaptureMode(CaptureMode.SPEECH) }
         org.robolectric.Shadows.shadowOf(app).grantPermissions(android.Manifest.permission.RECORD_AUDIO, android.Manifest.permission.POST_NOTIFICATIONS)
-        waitFor("Record now")
-        shot("15-launchpad-record-now")
-        rule.onNodeWithText("Record now").performClick()
+        waitFor("Quick start")
+        rule.onAllNodesWithText("Record now").assertCountEquals(0)      // one start, not two competing buttons
+        shot("15-launchpad-quick-start")
+        rule.onNodeWithText("Quick start").performClick()
         waitFor("ASK THIS NEXT")
         val session = runBlocking { app.db.dao().activeSession().first() }!!
-        assert(session.vibe == Vibe.AUTO && session.title.startsWith("Quick record") && session.briefMarkdown.isEmpty()) { session }
+        assert(session.vibe == Vibe.AUTO && session.title.startsWith("Meeting") && session.briefMarkdown.isEmpty()) { session }
         assert(session.captureMode == CaptureMode.SPEECH) { session }
         runBlocking { app.finishMeeting(session.id); app.prefs.setCaptureMode(CaptureMode.CHUNK) }
     }
 
     @Test
     @Config(qualifiers = "w412dp-h915dp-night-xxhdpi")
-    fun recordNowWithoutAGeminiKeyGoesStraightToSettings() {
+    fun quickStartWithoutAGeminiKeyGoesStraightToSettings() {
         runBlocking { app.prefs.setCaptureMode(CaptureMode.CHUNK) }
-        waitFor("Record now")
-        rule.onNodeWithText("Record now").performClick()
+        waitFor("Quick start")
+        rule.onNodeWithText("Quick start").performClick()
         waitFor("Test Gemini")
         assert(runBlocking { app.db.dao().activeSession().first() } == null)
     }
 
     @Test
     @Config(qualifiers = "w412dp-h915dp-night-xxhdpi")
-    fun theRecordNowShortcutOpensTheMeetingAlreadyRunning() {
+    fun theQuickStartShortcutOpensTheMeetingAlreadyRunning() {
         val id = seedLiveMeeting()
         rule.activityRule.scenario.onActivity {
             it.onNewIntent(android.content.Intent(MainActivity.ACTION_RECORD_NOW))
