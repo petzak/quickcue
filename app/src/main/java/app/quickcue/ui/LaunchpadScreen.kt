@@ -227,7 +227,7 @@ fun LaunchpadScreen(
                         when (mode) {
                             CaptureMode.CHUNK -> "Records the room and has Gemini transcribe it with speaker labels, about every ${settings.chunkSeconds} seconds. Best for laptop speakers and several voices."
                             CaptureMode.SPEECH -> "Instant captions from your phone's own speech recognition. No recording and no speaker labels."
-                            else -> "No microphone. You type or paste notes in the Transcript drawer."
+                            else -> "No microphone. You type or paste notes on the Transcript page."
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
