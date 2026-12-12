@@ -11,6 +11,7 @@ import androidx.core.content.ContextCompat
 import app.quickcue.MeetingEngine
 import app.quickcue.ai.AiError
 import app.quickcue.ai.Strategist
+import app.quickcue.ai.metered
 import app.quickcue.ai.TranscribeRequest
 import app.quickcue.ai.Unclear
 import app.quickcue.ai.Transcriber
@@ -296,7 +297,8 @@ class Listener(
                         val corrections = before.filter { it.source == MeetingEngine.SOURCE_CORRECTION }
                             .takeLast(MAX_CORRECTIONS).joinToString("\n") { it.text.trim('[', ']') }
                         val hints = listOf(
-                            Strategist.aboutText(dao.aboutMeOnce()),
+                            // Names and jargon from the work profile; a Personal session leaves it out.
+                            Strategist.aboutText(Strategist.aboutFor(dao.aboutMeOnce(), session?.vibe.orEmpty())),
                             session?.briefMarkdown.orEmpty(),
                             if (corrections.isBlank()) "" else "Corrections from the user so far:\n$corrections",
                             when (session?.vibe) {
@@ -310,16 +312,15 @@ class Listener(
                             Wav.wrap(recording.read(piece.from, piece.to)) to voices?.let { Wav.wrap(recording.read(it.from, it.to)) }
                         }
                         val spoken = before.filter { it.source == MeetingEngine.SOURCE_AUDIO }
-                        val segments = transcriber.transcribe(
-                            TranscribeRequest(
-                                newAudioWav = newAudio,
-                                contextAudioWav = contextAudio,
-                                // Read back from the database so speaker names you corrected are the ones sent.
-                                contextTranscript = spoken.takeLast(CONTEXT_LINES).joinToString("\n") { Unclear.strip(it.text) },
-                                knownSpeakers = spoken.mapNotNull { MeetingEngine.splitSpeaker(it)?.first }.distinct(),
-                                hints = hints,
-                            )
+                        val request = TranscribeRequest(
+                            newAudioWav = newAudio,
+                            contextAudioWav = contextAudio,
+                            // Read back from the database so speaker names you corrected are the ones sent.
+                            contextTranscript = spoken.takeLast(CONTEXT_LINES).joinToString("\n") { Unclear.strip(it.text) },
+                            knownSpeakers = spoken.mapNotNull { MeetingEngine.splitSpeaker(it)?.first }.distinct(),
+                            hints = hints,
                         )
+                        val segments = metered(sessionId) { transcriber.transcribe(request) }
                         val ids = engine.addTranscript(sessionId, segments.map { it.asLine() })
                         // Keep the last piece that had speech as the voice reference for the next one.
                         if (ids.isNotEmpty()) previous = piece

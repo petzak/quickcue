@@ -48,7 +48,12 @@ data class StrategyUpdate(
     val askNext: List<AskNext> = emptyList(),
     val watchOut: List<WatchOut> = emptyList(),
     val ledgerOperations: List<LedgerOp> = emptyList(),
+    /** Watch Outs on screen that the meeting has since settled, by the number shown to the model. */
+    val resolvedAlerts: List<ResolvedAlert> = emptyList(),
 )
+
+@Serializable
+data class ResolvedAlert(val number: Long, val how: String = "")
 
 @Serializable
 data class AskNext(val question: String, val why: String = "")
@@ -106,6 +111,10 @@ object Strategist {
                 put("type", "array")
                 put("items", obj(mapOf("title" to STRING, "detail" to STRING, "counterQuestion" to STRING)))
             }
+            putJsonObject("resolvedAlerts") {
+                put("type", "array")
+                put("items", obj(mapOf("number" to INTEGER, "how" to STRING)))
+            }
             putJsonObject("ledgerOperations") {
                 put("type", "array")
                 put(
@@ -123,7 +132,7 @@ object Strategist {
                 )
             }
         }
-        putJsonArray("required") { add(str("askNext")); add(str("watchOut")); add(str("ledgerOperations")) }
+        putJsonArray("required") { add(str("askNext")); add(str("watchOut")); add(str("resolvedAlerts")); add(str("ledgerOperations")) }
         put("additionalProperties", false)
     }
 
@@ -138,7 +147,9 @@ object Strategist {
 
             askNext: the one or two best questions for the user to ask right now, given where the conversation is and the meeting vibe. Each is a ready-to-say question of at most about 18 words, with a "why" of a few words. Return an empty list to keep the questions already on screen; do that when nothing better has come up. Never repeat a question the user already asked or dismissed.
 
-            watchOut: only when something new and real surfaces: one of the user's red lines being crossed, a deadline slipping, scope or blame quietly shifting to the user, or a commitment that conflicts with something agreed earlier. Give a title of a few words, one sentence of detail, and a calm counter-question the user can ask. Most syncs should return an empty list. A false alarm costs the user attention at the worst moment, and alerts already on screen stay there, so never repeat one.
+            watchOut: only when something new and real surfaces: one of the user's red lines being crossed, a deadline slipping, scope or blame quietly shifting to the user, or a commitment that conflicts with something agreed earlier. Give a title of a few words, one sentence of detail, and a calm counter-question the user can ask. Most syncs should return an empty list. A false alarm costs the user attention at the worst moment, so never repeat an alert that is listed in <alerts_on_screen> or <alerts_cleared>.
+
+            resolvedAlerts: alerts in <alerts_on_screen> that the meeting has since clearly settled: the date was confirmed, an owner was named, the concern was answered or withdrawn. Give the alert's number and "how" in a few words (for example "Dana confirmed May 30"). It then leaves the screen, so list one only when the transcript plainly shows it is settled; a topic that merely moved on is not settled, and when in doubt leave it up. Usually an empty list.
 
             ledgerOperations: the running record of what was actually agreed. Categories: DECISION (something the group decided), MY_PROMISE (something the user committed to), OTHERS_PROMISE (something someone else committed to the user or the group). Use ADD with a new short kebab-case stableKey for a new item. When the conversation changes an item already in the ledger (someone backtracks, a date moves, the owner changes), use REVISE with that item's existing stableKey and the full corrected text, so the ledger never contradicts itself. Record only what was actually agreed, not ideas that were floated. One line per item, at most about 20 words. Put the responsible person in owner and any stated deadline in dueDate, in the words used in the meeting; leave them empty when not stated. Return an empty list when nothing changed.
 
@@ -150,44 +161,52 @@ object Strategist {
         appendLine()
         appendLine("Meeting vibe: ${Vibe.label(vibe)}. ${vibeGuidance(vibe)}")
         appendLine()
-        appendLine("<about_me>")
-        appendLine(aboutText(about).ifBlank { "(not provided)" })
-        appendLine("</about_me>")
+        appendLine(aboutBlock(about, vibe))
         appendLine()
         appendLine("<meeting_brief>")
         appendLine(brief.ifBlank { "(none)" })
         append("</meeting_brief>")
     }
 
-    internal fun vibeGuidance(vibe: String) = when (vibe) {
-        Vibe.PERSONAL -> PERSONAL_GUIDANCE
-        Vibe.TEAM ->
-            "This is a recurring team or department meeting: status, touch base, how the team works, not one project. Favor questions that make clear what is expected of the user and their team, surface blockers and decisions that affect them, and catch action items handed out in passing without an owner or a date. Do not press for project-level detail nobody raised."
-        Vibe.GROUP ->
-            "This is a large session such as a training, all-hands or presentation, where the user mostly listens and rarely speaks. askNext: usually empty; offer at most one question, and only when something that matters to the user is unclear and worth asking the presenter. watchOut: only what affects the user directly, such as a deadline, a required action or a change to how they work. ledgerOperations: DECISION is a key takeaway or announcement the user will want to remember, MY_PROMISE is something the user now has to do as a result, OTHERS_PROMISE is something the presenters said they will provide or do."
-        Vibe.AUTO ->
-            "The user started without saying what kind of conversation this is. Work it out from what is said and adapt: a project meeting (pin down scope, owners, dates), a team or status meeting (expectations, blockers, action items), a large session where the user mostly listens (key takeaways and their to-dos, almost no questions), a one-on-one (what the other person really thinks), or something personal: a casual conversation, or the user alone thinking out loud, where every line is theirs and the useful cue is a question that moves their thinking forward. Until it is clear which, keep cues few and safe. Outside work, drop the workplace framing above."
-        Vibe.EXEC_VISIBILITY ->
-            "Senior people are in the room. Favor questions that show the user's grasp of impact, tradeoffs and risk, and that get explicit decisions and owners on record."
-        Vibe.PROJECT_DELIVERY ->
-            "This is about shipping. Favor questions that pin down scope, owners, dates, dependencies and what is blocked, and catch commitments that are vague."
-        else ->
-            "This is a one-on-one. Favor questions that surface what the other person really thinks, clarify expectations of the user, and advance the user's personal goals."
+    /** About Me is the user's work profile, so a Personal session never sees it. */
+    fun aboutFor(about: AboutMeProfile?, vibe: String): AboutMeProfile? = if (vibe == Vibe.PERSONAL) null else about
+
+    internal fun aboutBlock(about: AboutMeProfile?, vibe: String) = buildString {
+        appendLine("<about_me>")
+        appendLine(
+            if (vibe == Vibe.PERSONAL) "(left out on purpose: this is a personal session, so assume nothing about the user's job)"
+            else aboutText(about).ifBlank { "(not provided)" }
+        )
+        append("</about_me>")
     }
 
-    /** Replaces the work-meeting framing of the prompts above it for a personal session. */
+    internal fun vibeGuidance(vibe: String) = when (Vibe.normalize(vibe)) {
+        Vibe.PERSONAL -> PERSONAL_GUIDANCE
+        Vibe.AUTO ->
+            "The user started without saying what kind of conversation this is. Work it out from what is said and adapt: work on a specific project (pin down scope, owners, dates and what is blocked), any other work conversation (follow the brief and the user's notes; expectations, blockers, action items; in a one-on-one, what the other person really thinks; in a large session where the user mostly listens, key takeaways and their to-dos with almost no questions), or something personal: a casual conversation, or the user alone thinking out loud, where every line is theirs and the useful cue is a question that moves their thinking forward. Until it is clear which, keep cues few and safe. Outside work, drop the workplace framing above and ignore <about_me>."
+        Vibe.PROJECT_DELIVERY ->
+            "This is about a specific project and the user's own deliverables on it. Favor questions that pin down scope, owners, dates, dependencies and what is blocked, and catch commitments that are vague or that quietly land on the user."
+        else -> PROFESSIONAL_GUIDANCE
+    }
+
+    private const val PROFESSIONAL_GUIDANCE =
+        "This is a work conversation that is not about one project's deliverables: a team, status or department meeting, a one-on-one, a training or an all-hands. " +
+            "What the user wants out of it comes from <meeting_brief> and <user_notes>: when they list talking points or goals, askNext should help the user land those at the right moment, in their own words, before anything else. " +
+            "Beyond that, read the room from the transcript and adapt. In a team or status meeting: what is expected of the user and their team, blockers and decisions that affect them, and action items handed out in passing without an owner or a date. In a one-on-one: what the other person really thinks, and what they expect of the user. In a large session where the user mostly listens: askNext is usually empty, watchOut only for what affects the user directly (a deadline, a required action, a change to how they work), and the ledger keeps key takeaways as DECISION and what the user now has to do as MY_PROMISE. " +
+            "Do not press for project-level detail nobody raised."
+
     private const val PERSONAL_GUIDANCE =
         "This is NOT a work meeting, so drop the workplace framing above. The user is either in a casual conversation (a friend, family, an appointment, a call) or alone, thinking out loud; a transcript with only \"Me\" lines is the user thinking out loud. " +
             "askNext: when they are thinking out loud, offer the one or two questions that would move their thinking forward (what they are assuming, what would change their mind, what the next concrete step is). In a conversation, offer questions worth asking the other person, curious and natural, never interrogating. " +
             "watchOut: stay quiet unless something real comes up, such as a contradiction with what they said earlier, a decision resting on an unchecked assumption, or something being agreed to casually that they may regret. No office politics. " +
             "ledgerOperations: DECISION is a conclusion or decision the user reached, MY_PROMISE is something the user said they will do (a to-do), OTHERS_PROMISE is something another person said they will do. Capture ideas worth keeping as DECISION only once the user settles on them. " +
-            "Work details in <about_me> (stakeholders, red lines) apply only if the talk turns to work."
+            "The user's work profile is left out of personal sessions on purpose, so assume nothing about their job."
 
     /** A short note on the type for the chat and the speaker check, which do not need the full cue guidance. */
-    internal fun vibeNote(vibe: String) = when (vibe) {
+    internal fun vibeNote(vibe: String) = when (Vibe.normalize(vibe)) {
         Vibe.PERSONAL -> " This is not a work meeting: the user is in a casual conversation or thinking out loud alone, where every line is theirs (\"Me\")."
         Vibe.AUTO -> " The user started recording without saying what kind of conversation this is; work it out from the transcript. If only one person is speaking, it is the user thinking out loud (\"Me\")."
-        Vibe.GROUP -> " This is a large session such as a training or all-hands, where the user mostly listens."
+        Vibe.PROFESSIONAL -> " This is a work conversation that is not about one project: a team or status meeting, a one-on-one, or a large session where the user mostly listens."
         else -> ""
     }
 
@@ -232,9 +251,15 @@ object Strategist {
         appendLine("<questions_already_asked_or_dismissed>")
         asks.filter { it.isDismissed }.forEach { appendLine("- ${it.title}") }
         appendLine("</questions_already_asked_or_dismissed>")
-        appendLine("<alerts_already_raised>")
-        signals.filter { it.type == SignalType.WATCH_OUT }.forEach { appendLine("- ${it.title}") }
-        append("</alerts_already_raised>")
+        val alerts = signals.filter { it.type == SignalType.WATCH_OUT }
+        appendLine("<alerts_on_screen>")
+        alerts.filter { !it.isDismissed }.forEach {
+            appendLine("[${it.id}] ${it.title}${if (it.detail.isBlank()) "" else ": ${it.detail}"}")
+        }
+        appendLine("</alerts_on_screen>")
+        appendLine("<alerts_cleared>")
+        alerts.filter { it.isDismissed }.forEach { appendLine("- ${it.title}") }
+        append("</alerts_cleared>")
     }
 
     private fun earlierTail(segments: List<TranscriptSegment>): String {
@@ -261,7 +286,7 @@ object Strategist {
         append(
             when {
                 isFinalPass ->
-                    "The meeting has ended. Do one last reconciliation of the ledger against everything above: add anything agreed that is missing and revise anything that changed. Return empty askNext and watchOut."
+                    "The meeting has ended. Do one last reconciliation of the ledger against everything above: add anything agreed that is missing and revise anything that changed. Return empty askNext and watchOut; resolvedAlerts may list alerts the meeting settled by its end."
                 fresh.isEmpty() ->
                     "The user tapped Refresh and wants fresh questions now. Return one or two new askNext questions based on where the conversation stands."
                 else -> "Process the new transcript and return this sync's update."
@@ -279,9 +304,7 @@ object Strategist {
         )
         appendLine()
         appendLine("Meeting vibe: ${Vibe.label(vibe)}.")
-        appendLine("<about_me>")
-        appendLine(aboutText(about).ifBlank { "(not provided)" })
-        appendLine("</about_me>")
+        appendLine(aboutBlock(about, vibe))
         appendLine("<meeting_brief>")
         appendLine(brief.ifBlank { "(none)" })
         append("</meeting_brief>")

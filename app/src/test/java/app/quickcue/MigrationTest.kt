@@ -50,7 +50,7 @@ class MigrationTest {
 
         // Room checks the upgraded tables against what this version expects and throws on any mismatch.
         val db = Room.databaseBuilder(context, QuickCueDb::class.java, name)
-            .addMigrations(QuickCueDb.MIGRATION_1_2).allowMainThreadQueries().build()
+            .addMigrations(QuickCueDb.MIGRATION_1_2, QuickCueDb.MIGRATION_2_3).allowMainThreadQueries().build()
         try {
             runBlocking {
                 val dao = db.dao()
@@ -62,6 +62,49 @@ class MigrationTest {
                 // And the new columns work on old rows.
                 dao.updateSegmentSpeaker(line.id, "Sam: Hello.", locked = true)
                 assertEquals(true, dao.transcriptOnce(7).single().speakerLocked)
+            }
+        } finally {
+            db.close()
+            context.deleteDatabase(name)
+        }
+    }
+
+    @Test
+    fun aVersion2DatabaseGainsSettledAlertsAndApiUsage() {
+        val name = "migration-test-2.db"
+        context.deleteDatabase(name)
+        val schema = Json.parseToJsonElement(File("schemas/app.quickcue.data.QuickCueDb/2.json").readText())
+            .jsonObject["database"]!!.jsonObject
+        val old = context.openOrCreateDatabase(name, Context.MODE_PRIVATE, null)
+        schema["entities"]!!.jsonArray.map { it.jsonObject }.forEach { entity ->
+            val table = entity["tableName"]!!.jsonPrimitive.content
+            old.execSQL(entity["createSql"]!!.jsonPrimitive.content.replace("\${TABLE_NAME}", table))
+            entity["indices"]?.jsonArray?.forEach {
+                old.execSQL(it.jsonObject["createSql"]!!.jsonPrimitive.content.replace("\${TABLE_NAME}", table))
+            }
+        }
+        schema["setupQueries"]!!.jsonArray.forEach { old.execSQL(it.jsonPrimitive.content) }
+        old.execSQL("INSERT INTO MeetingSession (id, title, vibe, briefMarkdown, providerUsed, captureMode, startedAt, status) VALUES (7, 'Old meeting', 'TEAM', 'brief', 'CLAUDE', 'CHUNK', 1, 'COMPLETED')")
+        old.execSQL("INSERT INTO SignalItem (id, sessionId, type, title, detail, suggestedCounter, isDismissed, createdAt) VALUES (3, 7, 'WATCH_OUT', 'Date slipping', 'd', 'c', 0, 2)")
+        old.version = 2
+        old.close()
+
+        val db = Room.databaseBuilder(context, QuickCueDb::class.java, name)
+            .addMigrations(QuickCueDb.MIGRATION_1_2, QuickCueDb.MIGRATION_2_3).allowMainThreadQueries().build()
+        try {
+            runBlocking {
+                val dao = db.dao()
+                // A meeting saved under an old type keeps its row and now reads as Professional.
+                assertEquals("Professional", app.quickcue.data.Vibe.label(dao.sessionOnce(7)!!.vibe))
+                assertEquals("", dao.signalsOnce(7).single().resolvedHow)
+                dao.resolveSignal(3, "Dana confirmed May 30")
+                val alert = dao.signalsOnce(7).single()
+                assertEquals("Dana confirmed May 30", alert.resolvedHow)
+                assertEquals(true, alert.isDismissed)
+                assertEquals(emptyList<app.quickcue.data.ApiUsage>(), dao.usageOnce(7))
+                dao.saveUsage(app.quickcue.data.ApiUsage(7, "Claude", "claude-opus-5-5", calls = 1, inputTokens = 10, outputTokens = 2))
+                dao.saveUsage(app.quickcue.data.ApiUsage(7, "Claude", "claude-opus-5-5", calls = 2, inputTokens = 20, outputTokens = 4))
+                assertEquals(2, dao.usageOnce(7).single().calls)
             }
         } finally {
             db.close()

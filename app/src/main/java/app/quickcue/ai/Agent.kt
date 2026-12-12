@@ -71,9 +71,7 @@ object Agent {
 
     private fun background(about: AboutMeProfile?, vibe: String, brief: String) = buildString {
         appendLine("Meeting vibe: ${Vibe.label(vibe)}.${Strategist.vibeNote(vibe)}")
-        appendLine("<about_me>")
-        appendLine(Strategist.aboutText(about).ifBlank { "(not provided)" })
-        appendLine("</about_me>")
+        appendLine(Strategist.aboutBlock(about, vibe))
         appendLine("<meeting_brief>")
         appendLine(brief.ifBlank { "(none)" })
         append("</meeting_brief>")

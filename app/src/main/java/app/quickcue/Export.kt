@@ -58,7 +58,9 @@ object Export {
             appendLine()
             appendLine("## Watch Outs")
             appendLine()
-            alerts.forEach { appendLine("- **${it.title}**: ${it.detail}") }
+            alerts.forEach {
+                appendLine("- **${it.title}**: ${it.detail}" + if (it.resolvedHow.isBlank()) "" else " (Settled in the meeting: ${it.resolvedHow})")
+            }
         }
         val notes = if (includePrivate) qa.filter { it.savedNote.isNotBlank() } else emptyList()
         if (notes.isNotEmpty()) {

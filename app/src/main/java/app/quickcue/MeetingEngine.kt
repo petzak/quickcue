@@ -5,6 +5,7 @@ import app.quickcue.ai.AiError
 import app.quickcue.ai.LineSpeaker
 import app.quickcue.ai.Strategist
 import app.quickcue.ai.Unclear
+import app.quickcue.ai.metered
 import app.quickcue.ai.StrategistProvider
 import app.quickcue.ai.StrategyUpdate
 import app.quickcue.data.MeetingSession
@@ -77,13 +78,27 @@ class MeetingEngine(
     suspend fun startSession(vibe: String, brief: String, captureMode: String = "NOTES"): Long {
         clearBanner()
         val started = now()
-        val title = (if (vibe == Vibe.PERSONAL) "Personal" else "Meeting") + " · " + SimpleDateFormat("MMM d, h:mm a", Locale.getDefault()).format(Date(started))
+        val title = titlePrefix(vibe) + SimpleDateFormat("MMM d, h:mm a", Locale.getDefault()).format(Date(started))
         return dao.insertSession(
             MeetingSession(
                 title = title, vibe = vibe, briefMarkdown = brief.trim(),
                 providerUsed = Provider.CLAUDE, captureMode = captureMode, startedAt = started,
             )
         )
+    }
+
+    /**
+     * Changes the meeting type while it runs (or back to AUTO). What is on screen stays; a sync starts
+     * right away so the next cues follow the new type. Switching to Personal also stops sending About Me.
+     */
+    suspend fun setType(sessionId: Long, vibe: String) {
+        val session = dao.sessionOnce(sessionId) ?: return
+        if (session.vibe == vibe) return
+        dao.updateSession(session.copy(vibe = vibe, title = retitle(session.title, vibe)))
+        if (session.status == SessionStatus.ACTIVE) {
+            pending?.cancel()
+            scope.launch { sync(sessionId, force = true) }
+        }
     }
 
     /** Saves a typed or pasted note and schedules a sync shortly after, so quick bursts batch up. */
@@ -165,7 +180,9 @@ class MeetingEngine(
         val line = if (parts != null) "${parts.first}: $clean" else clean
         if (line == seg.text) return
         dao.updateSegmentText(seg.id, line)
-        if (clean != before && seg.isSynced) {
+        // After the meeting has ended an edit only fixes the saved transcript; it does not wake the AI again.
+        val live = dao.sessionOnce(sessionId)?.status == SessionStatus.ACTIVE
+        if (clean != before && seg.isSynced && live) {
             dao.insertSegment(
                 TranscriptSegment(
                     sessionId = sessionId, source = SOURCE_CORRECTION, createdAt = now(),
@@ -259,13 +276,15 @@ class MeetingEngine(
                 val corrections = all.filter { it.source == SOURCE_CORRECTION }.map { it.text.trim('[', ']') }
                 lastReviewAt = now()
                 val review = Agent.parseReview(
-                    provider.structured(
-                        model(),
-                        Agent.reviewSystemPrompt(dao.aboutMeOnce(), session.vibe, session.briefMarkdown),
-                        Agent.reviewUserMessage(corrections, window, omitted = window.size < spoken.size),
-                        Agent.reviewSchema,
-                        maxTokens = 8000,
-                    )
+                    metered(sessionId) {
+                        provider.structured(
+                            model(),
+                            Agent.reviewSystemPrompt(dao.aboutMeOnce(), session.vibe, session.briefMarkdown),
+                            Agent.reviewUserMessage(corrections, window, omitted = window.size < spoken.size),
+                            Agent.reviewSchema,
+                            maxTokens = 8000,
+                        )
+                    }
                 )
                 val allowed = window.map { it.id }.toSet()
                 applyLineSpeakers(sessionId, review.fixes.filter { it.line in allowed }, byUser = false)
@@ -326,18 +345,20 @@ class MeetingEngine(
 
                 _state.update { it.copy(syncing = true) }
                 try {
-                    val update = provider.sync(
-                        model(),
-                        Strategist.systemPrompt(dao.aboutMeOnce(), session.vibe, session.briefMarkdown),
-                        Strategist.syncUserMessage(
-                            ledger = dao.ledgerOnce(sessionId),
-                            signals = dao.signalsOnce(sessionId),
-                            synced = segments.filter { it.isSynced },
-                            fresh = fresh,
-                            isFinalPass = finalPass,
-                            notes = notes(sessionId),
-                        ),
-                    )
+                    val update = metered(sessionId) {
+                        provider.sync(
+                            model(),
+                            Strategist.systemPrompt(dao.aboutMeOnce(), session.vibe, session.briefMarkdown),
+                            Strategist.syncUserMessage(
+                                ledger = dao.ledgerOnce(sessionId),
+                                signals = dao.signalsOnce(sessionId),
+                                synced = segments.filter { it.isSynced },
+                                fresh = fresh,
+                                isFinalPass = finalPass,
+                                notes = notes(sessionId),
+                            ),
+                        )
+                    }
                     apply(sessionId, update)
                     if (fresh.isNotEmpty()) dao.markSynced(fresh.map { it.id })
                     _state.update { it.copy(syncing = false, banner = null, lastSyncAt = now()) }
@@ -389,7 +410,12 @@ class MeetingEngine(
             }
         }
 
-        // Watch Out: alerts only ever get added; the user dismisses them.
+        // Watch Out: the AI adds alerts, and takes one off the screen only when the meeting settled it.
+        // How it was settled is kept, so the summary can show it and a wrong call is easy to spot.
+        val open = signals.filter { it.type == SignalType.WATCH_OUT && !it.isDismissed }.associateBy { it.id }
+        update.resolvedAlerts.distinctBy { it.number }.forEach { settled ->
+            open[settled.number]?.let { dao.resolveSignal(it.id, settled.how.trim().ifEmpty { SETTLED }) }
+        }
         val raised = signals.filter { it.type == SignalType.WATCH_OUT }.map { it.title.lowercase() }.toMutableSet()
         update.watchOut.forEach {
             val title = it.title.trim()
@@ -421,12 +447,14 @@ class MeetingEngine(
         return try {
             val signals = dao.signalsOnce(sessionId)
             val reply = Agent.parseReply(
-                provider.structured(
-                    model(),
-                    Agent.chatSystemPrompt(dao.aboutMeOnce(), session.vibe, session.briefMarkdown),
-                    Agent.chatUserMessage(dao.ledgerOnce(sessionId), signals, notes(sessionId), dao.transcriptOnce(sessionId), question),
-                    Agent.replySchema,
-                )
+                metered(sessionId) {
+                    provider.structured(
+                        model(),
+                        Agent.chatSystemPrompt(dao.aboutMeOnce(), session.vibe, session.briefMarkdown),
+                        Agent.chatUserMessage(dao.ledgerOnce(sessionId), signals, notes(sessionId), dao.transcriptOnce(sessionId), question),
+                        Agent.replySchema,
+                    )
+                }
             )
             val done = mutableListOf<String>()
             reply.renameSpeakers.forEach {
@@ -493,6 +521,23 @@ class MeetingEngine(
     }
 
     companion object {
+        /** Shown when the AI retired a Watch Out without saying how. */
+        const val SETTLED = "Settled in the meeting"
+
+        private const val MEETING = "Meeting \u00b7 "
+        private const val PERSONAL = "Personal \u00b7 "
+        fun titlePrefix(vibe: String) = if (vibe == Vibe.PERSONAL) PERSONAL else MEETING
+
+        /** Keeps an automatic title in step with the type; a title the user would not recognise is left alone. */
+        fun retitle(title: String, vibe: String): String {
+            val rest = when {
+                title.startsWith(MEETING) -> title.removePrefix(MEETING)
+                title.startsWith(PERSONAL) -> title.removePrefix(PERSONAL)
+                else -> return title
+            }
+            return titlePrefix(vibe) + rest
+        }
+
         const val FINISH_TIMEOUT_MS = 25_000L
         const val SOURCE_AUDIO = "AUDIO"
         const val SOURCE_SPEECH = "SPEECH"

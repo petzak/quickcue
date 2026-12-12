@@ -136,4 +136,28 @@ class GeminiClientTest {
         val e = assertThrows(AiError.MissingKey::class.java) { runBlocking { noKey.transcribe(request(false)) } }
         assertTrue(e.message!!.contains("Gemini"))
     }
+
+    @Test
+    fun tokenCountsAreReportedWithThinkingBilledAsOutput() = runBlocking {
+        val seen = mutableListOf<app.quickcue.ai.TokenCount>()
+        val metered = GeminiClient(
+            keyProvider = { "g-key" }, model = { "gemini-3.8-flash" }, thinkingLevel = { "medium" },
+            baseUrl = server.url("").toString().trimEnd('/'), base64 = { Base64.getEncoder().encodeToString(it) }, onUsage = { seen += it },
+        )
+        server.enqueue(MockResponse().setBody(
+            """{"candidates":[{"content":{"role":"model","parts":[{"text":"{\"segments\":[]}"}]},"finishReason":"STOP"}],
+               "usageMetadata":{"promptTokenCount":2100,"candidatesTokenCount":80,"thoughtsTokenCount":300,"totalTokenCount":2480,
+               "promptTokensDetails":[{"modality":"AUDIO","tokenCount":1900}]}}"""
+        ))
+        metered.transcribe(request(false))
+        assertEquals(app.quickcue.ai.TokenCount("Gemini", "gemini-3.8-flash", input = 2100, output = 380), seen.single())
+
+        // An empty usage block still counts the call, with no tokens; a reply with none at all counts nothing.
+        server.enqueue(reply("""{"segments":[]}"""))
+        metered.transcribe(request(false))
+        assertEquals(app.quickcue.ai.TokenCount("Gemini", "gemini-3.8-flash", input = 0, output = 0), seen.last())
+        server.enqueue(MockResponse().setBody("""{"candidates":[{"content":{"role":"model","parts":[{"text":"{\"segments\":[]}"}]},"finishReason":"STOP"}]}"""))
+        metered.transcribe(request(false))
+        assertEquals(2, seen.size)
+    }
 }

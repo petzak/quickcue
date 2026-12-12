@@ -1,6 +1,7 @@
 package app.quickcue
 
 import app.quickcue.data.AboutMeProfile
+import app.quickcue.data.ApiUsage
 import app.quickcue.data.LiveTruthItem
 import app.quickcue.data.MeetingSession
 import app.quickcue.data.PrivateQaEntry
@@ -52,6 +53,9 @@ class FakeDao : QuickCueDao {
     override suspend fun dismissSignal(id: Long) {
         signals.replaceAll { if (it.id == id) it.copy(isDismissed = true) else it }
     }
+    override suspend fun resolveSignal(id: Long, how: String) {
+        signals.replaceAll { if (it.id == id) it.copy(isDismissed = true, resolvedHow = how) else it }
+    }
     override suspend fun deleteSignals(ids: List<Long>) { signals.removeAll { it.id in ids } }
 
     override fun transcript(sessionId: Long): Flow<List<TranscriptSegment>> = emptyFlow()
@@ -73,5 +77,13 @@ class FakeDao : QuickCueDao {
     override suspend fun qaOnce(sessionId: Long) = qa.filter { it.sessionId == sessionId }
     override suspend fun insertQa(entry: PrivateQaEntry): Long {
         val id = nextId++; qa += entry.copy(id = id); return id
+    }
+
+    val usage = mutableListOf<ApiUsage>()
+    override fun usage(sessionId: Long): Flow<List<ApiUsage>> = emptyFlow()
+    override suspend fun usageOnce(sessionId: Long) = usage.filter { it.sessionId == sessionId }
+    override suspend fun saveUsage(row: ApiUsage) {
+        usage.removeAll { it.sessionId == row.sessionId && it.provider == row.provider && it.model == row.model }
+        usage += row
     }
 }

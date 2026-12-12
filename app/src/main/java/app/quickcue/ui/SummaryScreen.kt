@@ -42,7 +42,11 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.quickcue.Export
 import app.quickcue.QuickCueApp
+import app.quickcue.ai.Pricing
+import app.quickcue.ai.Unclear
+import app.quickcue.data.ApiUsage
 import app.quickcue.data.LedgerCategory
+import app.quickcue.data.TranscriptSegment
 import app.quickcue.data.LiveTruthItem
 import app.quickcue.data.SignalType
 import app.quickcue.data.Vibe
@@ -62,6 +66,8 @@ fun SummaryScreen(app: QuickCueApp, sessionId: Long, onBack: () -> Unit) {
     val signals by remember(sessionId) { dao.signals(sessionId) }.collectAsStateWithLifecycle(emptyList())
     val transcript by remember(sessionId) { dao.transcript(sessionId) }.collectAsStateWithLifecycle(emptyList())
     val qa by remember(sessionId) { dao.qa(sessionId) }.collectAsStateWithLifecycle(emptyList())
+    val usage by remember(sessionId) { dao.usage(sessionId) }.collectAsStateWithLifecycle(emptyList())
+    var confirming by remember { mutableStateOf<TranscriptSegment?>(null) }
     var showTranscript by rememberSaveable { mutableStateOf(false) }
     var editing by remember { mutableStateOf<LiveTruthItem?>(null) }
     var sending by rememberSaveable { mutableStateOf<String?>(null) }   // "EMAIL" or "SHARE" while choosing what to include
@@ -145,6 +151,34 @@ fun SummaryScreen(app: QuickCueApp, sessionId: Long, onBack: () -> Unit) {
                     }
                 }
 
+                // Words the transcriber doubted and nobody confirmed during the meeting, for one pass now.
+                val unconfirmed = transcript.filter { it.source != MeetingEngine.SOURCE_CORRECTION && Unclear.has(it.text) }
+                if (unconfirmed.isNotEmpty()) {
+                    SectionCard(Modifier.fillMaxWidth()) {
+                        Text(
+                            "To confirm \u00b7 ${unconfirmed.size}",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = LocalSignals.current.watch,
+                        )
+                        Text(
+                            "Highlighted words were hard to hear. Tap a line to fix it or confirm it.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        unconfirmed.forEach { seg ->
+                            Text(
+                                unclearHighlighted(seg.text, LocalSignals.current.watch),
+                                style = MaterialTheme.typography.bodyMedium,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable(onClickLabel = "Fix or confirm this line") { confirming = seg }
+                                    .heightIn(min = 48.dp)
+                                    .padding(vertical = 8.dp),
+                            )
+                        }
+                    }
+                }
+
                 if (ledger.isEmpty()) {
                     SectionCard(Modifier.fillMaxWidth()) {
                         Text(
@@ -202,6 +236,13 @@ fun SummaryScreen(app: QuickCueApp, sessionId: Long, onBack: () -> Unit) {
                             Spacer(Modifier.height(8.dp))
                             Text(it.title, style = MaterialTheme.typography.titleSmall)
                             if (it.detail.isNotBlank()) Text(it.detail, style = MaterialTheme.typography.bodyMedium)
+                            if (it.resolvedHow.isNotBlank()) {
+                                Text(
+                                    "Settled in the meeting: ${it.resolvedHow}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = LocalSignals.current.truth,
+                                )
+                            }
                         }
                     }
                 }
@@ -234,8 +275,21 @@ fun SummaryScreen(app: QuickCueApp, sessionId: Long, onBack: () -> Unit) {
                         }
                     }
                 }
+                if (usage.isNotEmpty()) CostCard(usage, s.startedAt)
                 Spacer(Modifier.height(24.dp))
             }
+        }
+    }
+
+    confirming?.let { seg ->
+        val parts = MeetingEngine.splitSpeaker(seg)
+        EditorDialog {
+            LineEditor(
+                speaker = parts?.first,
+                marked = parts?.second ?: seg.text,
+                onSave = { words -> app.scope.launch { app.engine.editLine(seg.id, sessionId, words) }; confirming = null },
+                onCancel = { confirming = null },
+            )
         }
     }
 
@@ -269,6 +323,54 @@ fun SummaryScreen(app: QuickCueApp, sessionId: Long, onBack: () -> Unit) {
             onDismiss = { editing = null },
         )
     }
+}
+
+/**
+ * What this meeting's AI calls cost, worked out from the token counts the APIs returned. It is an
+ * estimate for the user's eyes only: it is never part of an email, share or copy.
+ */
+@Composable
+private fun CostCard(usage: List<ApiUsage>, startedAt: Long) {
+    SectionCard(Modifier.fillMaxWidth()) {
+        Text("API cost \u00b7 estimate", style = MaterialTheme.typography.titleMedium)
+        var total = 0.0
+        var unpriced = false
+        usage.forEach { u ->
+            val cost = Pricing.cost(u, startedAt)
+            if (cost == null) unpriced = true else total += cost
+            Spacer(Modifier.height(8.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("${u.provider} \u00b7 ${u.model}", style = MaterialTheme.typography.bodyLarge)
+                    Text(
+                        "${u.calls} ${if (u.calls == 1) "call" else "calls"} \u00b7 ${tokens(u.inputTokens + u.cacheReadTokens + u.cacheWriteTokens)} in \u00b7 ${tokens(u.outputTokens)} out",
+                        style = MonoLabel,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Text(cost?.let(Pricing::dollars) ?: "no price on file", style = MaterialTheme.typography.bodyLarge)
+            }
+        }
+        if (usage.size > 1) {
+            Spacer(Modifier.height(8.dp))
+            Row {
+                Text("Total", style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
+                Text(Pricing.dollars(total) + if (unpriced) " +" else "", style = MaterialTheme.typography.titleSmall)
+            }
+        }
+        Spacer(Modifier.height(8.dp))
+        Text(
+            "From the token counts each API returned, at list prices as of ${Pricing.AS_OF}. A Gemini key on the free tier is not charged. Your real bill is in each provider's console.",
+            style = MaterialTheme.typography.bodySmall,
+            color = LocalSignals.current.muted,
+        )
+    }
+}
+
+private fun tokens(n: Long): String = when {
+    n >= 1_000_000 -> String.format(Locale.US, "%.1fM", n / 1_000_000.0)
+    n >= 1_000 -> String.format(Locale.US, "%.0fk", n / 1_000.0)
+    else -> n.toString()
 }
 
 /** Longest text handed to another app. Android fails the hand-off well before a megabyte. */

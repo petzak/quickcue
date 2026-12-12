@@ -146,11 +146,13 @@ fun LaunchpadScreen(
     // screen's own copies may not have loaded yet in the first moment after launch.
     LaunchedEffect(recordNow) {
         if (!recordNow) return@LaunchedEffect
-        onRecordNowHandled()
         val running = dao.activeSession().first()
-        if (running != null) { onLive(running.id); return@LaunchedEffect }
         val saved = app.prefs.settings.first()
-        recordNowTapped(saved.hasGeminiKey, if (saved.captureMode == CaptureMode.SPEECH) CaptureMode.SPEECH else CaptureMode.CHUNK)
+        // Cleared only once everything is read: clearing it restarts this effect, and doing that
+        // first could cancel it mid-read, so the shortcut would sometimes do nothing.
+        onRecordNowHandled()
+        if (running != null) onLive(running.id)
+        else recordNowTapped(saved.hasGeminiKey, if (saved.captureMode == CaptureMode.SPEECH) CaptureMode.SPEECH else CaptureMode.CHUNK)
     }
 
     val pickBrief = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -225,7 +227,8 @@ fun LaunchpadScreen(
                     Spacer(Modifier.height(8.dp))
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Vibe.all.forEach { v ->
-                            FilterChip(selected = vibe == v, onClick = { vibe = v }, label = { Text(Vibe.label(v)) })
+                            // Tapping the chosen type again clears it, which hands the call back to QuickCue (Auto).
+                            FilterChip(selected = vibe == v, onClick = { vibe = if (vibe == v) Vibe.AUTO else v }, label = { Text(Vibe.label(v)) })
                         }
                     }
                     Spacer(Modifier.height(8.dp))
@@ -251,7 +254,15 @@ fun LaunchpadScreen(
 
                     Spacer(Modifier.height(20.dp))
                     InfoRow("AI", "Claude · ${settings.claudeModel}", onSettings)
-                    InfoRow("About Me", if (about?.isEmpty != false) "Not filled in" else about?.role?.ifBlank { "Filled in" } ?: "", onAboutMe)
+                    InfoRow(
+                        "About Me",
+                        when {
+                            vibe == Vibe.PERSONAL -> "Left out of Personal"
+                            about?.isEmpty != false -> "Not filled in"
+                            else -> about?.role?.ifBlank { "Filled in" } ?: ""
+                        },
+                        onAboutMe,
+                    )
 
                     Spacer(Modifier.height(12.dp))
                     Text("Listening", style = MaterialTheme.typography.titleMedium)

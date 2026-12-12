@@ -88,6 +88,11 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.Role
+import androidx.compose.material3.RadioButton
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -120,6 +125,7 @@ import app.quickcue.data.Settings
 import app.quickcue.data.SignalItem
 import app.quickcue.data.SignalType
 import app.quickcue.data.TranscriptSegment
+import app.quickcue.data.Vibe
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
@@ -170,6 +176,7 @@ fun LiveScreen(
     // Cues, Transcript and Chat sit side by side; swipe left or right, or tap a tab.
     val pager = rememberPagerState(pageCount = { 3 })
     var showFinish by rememberSaveable { mutableStateOf(false) }
+    var showType by rememberSaveable { mutableStateOf(false) }
     var finishing by rememberSaveable { mutableStateOf(false) }
     var pendingQuestion by rememberSaveable { mutableStateOf<String?>(null) }
     var qaError by rememberSaveable { mutableStateOf<String?>(null) }
@@ -254,6 +261,8 @@ fun LiveScreen(
                 xl = settings.xlText,
                 onToggleXl = { app.scope.launch { app.prefs.setXlText(!settings.xlText) } },
                 onFinish = { showFinish = true },
+                type = session?.vibe.orEmpty(),
+                onType = { showType = true },
                 page = pager.currentPage,
                 reviewCount = review.total,
                 onPage = { ui.launch { pager.animateScrollToPage(it) } },
@@ -297,7 +306,8 @@ fun LiveScreen(
                             )
                         }
                         val watchCard: @Composable () -> Unit = {
-                            WatchCard(alerts, text) { app.scope.launch { dao.dismissSignal(it.id) } }
+                            val settled = signals.filter { it.type == SignalType.WATCH_OUT && it.resolvedHow.isNotBlank() }
+                            WatchCard(alerts, settled, text) { app.scope.launch { dao.dismissSignal(it.id) } }
                         }
                         val truthCard: @Composable () -> Unit = { TruthCard(ledger, text, session?.vibe.orEmpty()) { editing = it } }
 
@@ -374,6 +384,12 @@ fun LiveScreen(
                 if (listen.draining) TextButton(onClick = { app.listener.finishNow() }) { Text("Finish now") }
             },
         )
+    } else if (showType) {
+        TypeDialog(
+            current = session?.vibe.orEmpty(),
+            onPick = { picked -> showType = false; app.scope.launch { engine.setType(sessionId, picked) } },
+            onDismiss = { showType = false },
+        )
     } else if (showFinish) {
         AlertDialog(
             onDismissRequest = { showFinish = false },
@@ -436,6 +452,8 @@ private fun LiveTopBar(
     xl: Boolean,
     onToggleXl: () -> Unit,
     onFinish: () -> Unit,
+    type: String,
+    onType: () -> Unit,
     page: Int,
     reviewCount: Int,
     onPage: (Int) -> Unit,
@@ -463,6 +481,16 @@ private fun LiveTopBar(
                     contentAlignment = Alignment.Center,
                 ) { Pill(pill.label, pill.color()) }
                 if (wide) LiveTabs(page, reviewCount, onPage, Modifier.weight(1f).padding(horizontal = 8.dp)) else Spacer(Modifier.weight(1f))
+                // The meeting type, as a four-letter code to fit the bar. Tap to switch it mid-meeting.
+                if (type.isNotEmpty()) {
+                    TextButton(
+                        onClick = onType,
+                        contentPadding = PaddingValues(horizontal = 8.dp),
+                        modifier = Modifier.semantics { contentDescription = "Meeting type: ${Vibe.label(type)}. Tap to change." },
+                    ) {
+                        Text(typeCode(type), style = MonoLabel.copy(fontSize = 14.sp), color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
                 TextButton(onClick = onToggleXl, contentPadding = PaddingValues(horizontal = 8.dp)) {
                     Text("XL", style = MonoLabel.copy(fontSize = 14.sp), color = if (xl) LocalSignals.current.ask else MaterialTheme.colorScheme.onSurfaceVariant)
                 }
@@ -621,7 +649,7 @@ private fun AskCard(
 }
 
 @Composable
-private fun WatchCard(alerts: List<SignalItem>, text: CueText, onDismiss: (SignalItem) -> Unit) {
+private fun WatchCard(alerts: List<SignalItem>, settled: List<SignalItem>, text: CueText, onDismiss: (SignalItem) -> Unit) {
     val accent = LocalSignals.current.watch
     if (alerts.isEmpty()) {
         CueCard {
@@ -630,6 +658,7 @@ private fun WatchCard(alerts: List<SignalItem>, text: CueText, onDismiss: (Signa
                 Spacer(Modifier.width(12.dp))
                 Text("All clear", style = text.small, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
+            SettledLine(settled)
         }
         return
     }
@@ -672,7 +701,67 @@ private fun WatchCard(alerts: List<SignalItem>, text: CueText, onDismiss: (Signa
                 TextButton(onClick = { onDismiss(alert) }, modifier = Modifier.align(Alignment.End)) { Text("Got it") }
             }
         }
+        SettledLine(settled)
     }
+}
+
+/** The last alert QuickCue took down because the meeting settled it, so a wrong call doesn't pass unseen. */
+@Composable
+private fun SettledLine(settled: List<SignalItem>) {
+    val last = settled.lastOrNull() ?: return
+    Text(
+        "Settled: ${last.title} (${last.resolvedHow})" + if (settled.size > 1) " +${settled.size - 1} more" else "",
+        style = MaterialTheme.typography.bodySmall,
+        color = LocalSignals.current.muted,
+        maxLines = 2,
+        overflow = TextOverflow.Ellipsis,
+        modifier = Modifier.padding(top = 6.dp),
+    )
+}
+
+internal fun typeCode(vibe: String) = when (Vibe.normalize(vibe)) {
+    Vibe.PROJECT_DELIVERY -> "PROJ"
+    Vibe.PERSONAL -> "PERS"
+    Vibe.AUTO -> "AUTO"
+    else -> "PROF"
+}
+
+/** Switches the meeting type mid-meeting. Auto is offered too, for handing the call back to QuickCue. */
+@Composable
+private fun TypeDialog(current: String, onPick: (String) -> Unit, onDismiss: () -> Unit) {
+    val now = Vibe.normalize(current)
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Meeting type") },
+        text = {
+            Column {
+                (Vibe.all + Vibe.AUTO).forEach { v ->
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .selectable(selected = v == now, role = Role.RadioButton, onClick = { onPick(v) })
+                            .heightIn(min = 56.dp)
+                            .padding(vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        RadioButton(selected = v == now, onClick = null)
+                        Spacer(Modifier.width(12.dp))
+                        Column {
+                            Text(Vibe.label(v), style = MaterialTheme.typography.titleMedium)
+                            Text(Vibe.blurb(v), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    "Changes the coaching from here on. What is already on screen stays.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = LocalSignals.current.muted,
+                )
+            }
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text("Close") } },
+    )
 }
 
 @Composable
@@ -979,7 +1068,7 @@ private fun TranscriptLine(seg: TranscriptSegment, fmt: SimpleDateFormat, unclea
 
 /** A dialog that only closes through its own buttons, so a stray tap or swipe never loses an edit. */
 @Composable
-private fun EditorDialog(content: @Composable () -> Unit) {
+internal fun EditorDialog(content: @Composable () -> Unit) {
     Dialog(onDismissRequest = {}, properties = DialogProperties(dismissOnClickOutside = false, usePlatformDefaultWidth = false)) {
         Surface(
             shape = CardShape,
@@ -1058,7 +1147,7 @@ private fun ChatPage(qa: List<PrivateQaEntry>, pending: String?, error: String?)
 
 /** Lets you fix the words of a line. Saving also confirms any words that were flagged as unclear. */
 @Composable
-private fun LineEditor(speaker: String?, marked: String, onSave: (String) -> Unit, onCancel: () -> Unit) {
+internal fun LineEditor(speaker: String?, marked: String, onSave: (String) -> Unit, onCancel: () -> Unit) {
     val original = remember(marked) { Unclear.strip(marked).trim() }
     val doubted = remember(marked) { Unclear.words(marked) }
     var words by rememberSaveable(marked) { mutableStateOf(original) }

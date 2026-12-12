@@ -12,6 +12,7 @@ import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.hasSetTextAction
 import app.quickcue.data.AboutMeProfile
+import app.quickcue.data.ApiUsage
 import app.quickcue.data.LiveTruthItem
 import app.quickcue.data.PrivateQaEntry
 import app.quickcue.data.SignalItem
@@ -94,14 +95,29 @@ class ScreensSmokeTest {
         // Personal mode: for casual conversations or thinking out loud. No consent prompt anywhere on the way in.
         rule.onNodeWithText("Personal").performScrollTo().performClick()
         waitFor("A note to self, thinking out loud")
-        rule.onNodeWithText("Team").assertExists()
-        rule.onNodeWithText("1:1").assertExists()
-        rule.onAllNodesWithText("Exec Visibility").assertCountEquals(0)
+        // Three types only; the older names are gone. Personal leaves the work profile out, and says so.
+        rule.onNodeWithText("Project").assertExists()
+        rule.onNodeWithText("Professional").assertExists()
+        listOf("Auto", "Team", "Group", "1:1", "Exec Visibility").forEach { rule.onAllNodesWithText(it).assertCountEquals(0) }
+        rule.onNodeWithText("Left out of Personal").assertExists()
         shot("02e-launchpad-personal")
         rule.onNodeWithText("Start meeting").performScrollTo().performClick()
         waitFor("ASK THIS NEXT")
         rule.onNodeWithText("All clear").assertExists()
         shot("03-live-empty")
+
+        // The type can be switched mid-meeting from the top bar, and switched back.
+        rule.onNodeWithText("PERS").performClick()
+        waitFor("Meeting type")
+        waitFor("Changes the coaching from here on")
+        shot("03b-type-dialog")
+        rule.onNodeWithText("Professional").performClick()
+        waitFor("PROF")
+        assert(runBlocking { app.db.dao().sessionOnce(1) }!!.let { it.vibe == Vibe.PROFESSIONAL && it.title.startsWith("Meeting") })
+        rule.onNodeWithText("PROF").performClick()
+        waitFor("Meeting type")
+        rule.onNodeWithText("Personal").performClick()
+        waitFor("PERS")
 
         // Transcript is a full page now, reached by its tab or a swipe.
         rule.onNodeWithText("Transcript").performClick()
@@ -211,7 +227,15 @@ class ScreensSmokeTest {
     @Test
     @Config(qualifiers = "w412dp-h915dp-night-xxhdpi")
     fun liveCardsDarkPortrait() {
-        seedLiveMeeting()
+        val id = seedLiveMeeting()
+        runBlocking {
+            val dao = app.db.dao()
+            // A word nobody confirmed, an alert the AI retired, and what the calls used.
+            dao.insertSegment(TranscriptSegment(sessionId = id, text = "Sam: Legal confirms on [[Thursday]].", source = "AUDIO", createdAt = 1, isSynced = true))
+            dao.insertSignal(SignalItem(sessionId = id, type = "WATCH_OUT", title = "Budget owner unclear", detail = "Nobody took the budget line.", isDismissed = true, resolvedHow = "Priya took it", createdAt = 1))
+            dao.saveUsage(ApiUsage(id, "Claude", "claude-opus-5-5", calls = 42, inputTokens = 180_000, cacheReadTokens = 900_000, cacheWriteTokens = 30_000, outputTokens = 21_000))
+            dao.saveUsage(ApiUsage(id, "Gemini", "gemini-3.8-flash", calls = 60, inputTokens = 260_000, outputTokens = 30_000))
+        }
         waitFor("MEETING IN PROGRESS")
         shot("06-launchpad-meeting-in-progress")
         rule.onNodeWithText("MEETING IN PROGRESS").performScrollTo().performClick()
@@ -221,6 +245,9 @@ class ScreensSmokeTest {
         rule.onNodeWithText("Scope creeping onto you").assertExists()
         rule.onNodeWithText("Ask: What would we drop to fit refunds in before March 17?").assertExists()
         rule.onAllNodesWithText("Sam said legal is reviewing", substring = true).assertCountEquals(0)
+        // An alert the AI took down is still named, so a wrong call can't pass unseen.
+        rule.onNodeWithText("Settled: Budget owner unclear (Priya took it)").assertExists()
+        rule.onNodeWithText("PROJ").assertExists()
         shot("07-live-cards-dark")
         rule.onNodeWithText("Legal sign-off has no date").performScrollTo().performClick()
         waitFor("Sam said legal is reviewing")
@@ -247,6 +274,24 @@ class ScreensSmokeTest {
         waitFor("Launch moves to March 17")
         shot("08-summary")
 
+        // The summary names how an alert was settled and what the meeting cost. Cost never goes into an email.
+        rule.onNodeWithText("Settled in the meeting: Priya took it").assertExists()
+        rule.onNodeWithText("API cost \u00b7 estimate").performScrollTo().assertExists()
+        rule.onNodeWithText("Claude \u00b7 claude-opus-5-5").assertExists()
+        rule.onNodeWithText("$1.47").assertExists()                      // 180k in, 900k cached, 30k cache writes, 21k out on Opus 5.5
+        rule.onNodeWithText("42 calls \u00b7 1.1M in \u00b7 21k out").assertExists()
+        rule.onNode(androidx.compose.ui.test.hasText("From the token counts each API returned", substring = true)).performScrollTo()
+        shot("08c-summary-cost")
+
+        // Words nobody confirmed during the meeting are listed for one pass, and confirming clears the list.
+        rule.onNodeWithText("To confirm \u00b7 1").performScrollTo().assertExists()
+        shot("08d-summary-to-confirm")
+        rule.onNodeWithText("Sam: Legal confirms on Thursday.").performScrollTo().performClick()
+        waitFor("Did I hear this right?")
+        rule.onNodeWithText("Yes, that's right").performClick()
+        rule.waitUntil(5000) { rule.onAllNodesWithText("To confirm", substring = true).fetchSemanticsNodes().isEmpty() }
+        assert(runBlocking { app.db.dao().transcriptOnce(id) }.none { it.text.contains("[[") })
+
         // Email: private notes stay out unless ticked, and the meeting goes to an email app.
         rule.onNodeWithText("Email").performClick()
         waitFor("Email this meeting")
@@ -257,6 +302,7 @@ class ScreensSmokeTest {
         val body = sent.getStringExtra(android.content.Intent.EXTRA_TEXT).orEmpty()
         assert(body.contains("Launch moves to March 17")) { body }
         assert(!body.contains("rollout deck numbers") && !body.contains("What did Sam commit to?")) { body }
+        assert(body.contains("(Settled in the meeting: Priya took it)") && !body.contains("API cost") && !body.contains("$1.47")) { body }
         assert(!sent.getStringExtra(android.content.Intent.EXTRA_SUBJECT).isNullOrBlank())
 
         rule.onNodeWithText("Share").performClick()

@@ -25,6 +25,11 @@ Plan: `docs/quickcue_implementation_plan.md`.
 - **0.3.2:** meeting types renamed to Project, Team, Group, 1:1 and Personal; a "Record now" button
   and app-icon shortcut that start recording with no type or brief and let the AI work out the
   kind of conversation.
+- **0.3.3:** three types (Project, Professional, Personal) with Auto when none is picked, switchable
+  from the live top bar; one Start button plus a small Quick start; Personal sessions never send
+  About Me; the AI can retire a Watch Out the meeting settled (shown as "Settled"); words left
+  unconfirmed are listed on the summary; an API cost estimate per meeting on the summary, from the
+  token counts each API returns. Database schema 3.
 - **Milestone 3:** vault with playback, search and file export; whole-recording re-transcription
   after the meeting; more transcription and AI providers.
 

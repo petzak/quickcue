@@ -2,6 +2,7 @@ package app.quickcue.ai
 
 import android.util.Base64
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.booleanOrNull
@@ -14,6 +15,7 @@ import kotlinx.serialization.json.putJsonArray
 import kotlinx.serialization.json.putJsonObject
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
+import kotlinx.serialization.json.longOrNull
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.util.concurrent.TimeUnit
@@ -29,6 +31,8 @@ class GeminiClient(
     private val baseUrl: String = "https://generativelanguage.googleapis.com",
     http: OkHttpClient = OkHttpClient(),
     private val base64: (ByteArray) -> String = { Base64.encodeToString(it, Base64.NO_WRAP) },
+    /** Told what each answered request used, for the cost estimate on the summary. */
+    private val onUsage: suspend (TokenCount) -> Unit = {},
 ) : Transcriber {
 
     private val http = http.newBuilder()
@@ -77,8 +81,21 @@ class GeminiClient(
         }
         val reply = post("$baseUrl/v1beta/models/$modelId:generateContent", key, body.toString())
         if (reply.code !in 200..299) throw errorFor(reply, modelId)
+        usageOf(reply.body, modelId)?.let { onUsage(it) }
         return parse(reply.body)
     }
+
+    /** The token counts Gemini reports with an answer. Thinking is billed as output. */
+    private fun usageOf(body: String, modelId: String): TokenCount? = runCatching {
+        val usage = Strategist.json.parseToJsonElement(body).jsonObject["usageMetadata"]?.jsonObject ?: return null
+        fun count(name: String) = (usage[name] as? JsonPrimitive)?.longOrNull ?: 0L
+        TokenCount(
+            provider = Pricing.GEMINI,
+            model = modelId,
+            input = count("promptTokenCount"),
+            output = count("candidatesTokenCount") + count("thoughtsTokenCount"),
+        )
+    }.getOrNull()
 
     override suspend fun test(): String {
         val key = keyProvider() ?: throw AiError.MissingKey("Gemini")

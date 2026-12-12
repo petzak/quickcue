@@ -57,6 +57,20 @@ class ClaudeClientTest {
     }
 
     @Test
+    fun tokenCountsAreReportedForTheModelThatAnswered() = runBlocking {
+        val seen = mutableListOf<app.quickcue.ai.TokenCount>()
+        val metered = ClaudeClient(keyProvider = { "sk-test" }, baseUrl = server.url("").toString().trimEnd('/'), onUsage = { seen += it })
+        server.enqueue(MockResponse().setBody(
+            """{"id":"msg_1","type":"message","role":"assistant","model":"claude-opus-5","stop_reason":"end_turn",
+               "content":[{"type":"text","text":"hello"}],
+               "usage":{"input_tokens":120,"cache_creation_input_tokens":900,"cache_read_input_tokens":3000,"output_tokens":45,"cache_creation":{"ephemeral_5m_input_tokens":900}}}"""
+        ))
+        assertEquals("hello", metered.ask("claude-opus-5-5", "SYS", "USER"))
+        // A fallback answered, so that is the model the cost belongs to.
+        assertEquals(app.quickcue.ai.TokenCount("Claude", "claude-opus-5", input = 120, output = 45, cacheRead = 3000, cacheWrite = 900), seen.single())
+    }
+
+    @Test
     fun modelsWithoutFallbackSupportDoNotGetTheBetaHeader() = runBlocking {
         server.enqueue(reply("hi"))
         assertEquals("hi", client.ask("claude-haiku-5-5", "S", "U"))

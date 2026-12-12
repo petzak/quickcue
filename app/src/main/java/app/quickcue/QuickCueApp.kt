@@ -4,6 +4,7 @@ import android.app.Application
 import androidx.room.Room
 import app.quickcue.ai.ClaudeClient
 import app.quickcue.ai.GeminiClient
+import app.quickcue.ai.UsageMeter
 import app.quickcue.audio.AutoStop
 import app.quickcue.audio.Listener
 import app.quickcue.audio.MicService
@@ -34,9 +35,10 @@ class QuickCueApp : Application() {
         super.onCreate()
         prefs = Prefs(this)
         db = Room.databaseBuilder(this, QuickCueDb::class.java, "quickcue.db")
-            .addMigrations(QuickCueDb.MIGRATION_1_2)
+            .addMigrations(QuickCueDb.MIGRATION_1_2, QuickCueDb.MIGRATION_2_3)
             .build()
-        claude = ClaudeClient(keyProvider = { prefs.claudeKey() })
+        val meter = UsageMeter(db.dao())
+        claude = ClaudeClient(keyProvider = { prefs.claudeKey() }, onUsage = meter::record)
         engine = MeetingEngine(
             dao = db.dao(),
             provider = claude,
@@ -48,6 +50,7 @@ class QuickCueApp : Application() {
             keyProvider = { prefs.geminiKey() },
             model = { prefs.settings.first().geminiModel },
             thinkingLevel = { prefs.settings.first().geminiThinking },
+            onUsage = meter::record,
         )
         listener = Listener(
             context = this,

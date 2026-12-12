@@ -4,6 +4,7 @@ import app.quickcue.ai.Agent
 import app.quickcue.ai.AiError
 import app.quickcue.ai.AskNext
 import app.quickcue.ai.LedgerOp
+import app.quickcue.ai.ResolvedAlert
 import app.quickcue.ai.StrategistProvider
 import app.quickcue.ai.StrategyUpdate
 import app.quickcue.ai.WatchOut
@@ -31,7 +32,9 @@ class MeetingEngineTest {
         val answers = ArrayDeque<Any>()          // StrategyUpdate, Throwable, or a gate to wait on
         var gate: CompletableDeferred<Unit>? = null
 
+        val systems = mutableListOf<String>()
         override suspend fun sync(model: String, system: String, user: String): StrategyUpdate {
+            systems += system
             userMessages += user
             gate?.await()
             return when (val a = answers.removeFirstOrNull() ?: StrategyUpdate()) {
@@ -491,5 +494,119 @@ class MeetingEngineTest {
         engine.renameSpeaker(id, "Speaker 1", "Sam")
         advanceUntilIdle()
         assertTrue(provider.structuredCalls.isEmpty())
+    }
+
+    @Test
+    fun theAiCanRetireAWatchOutTheMeetingSettled() = runTest {
+        val dao = FakeDao(); val provider = FakeProvider()
+        val engine = engine(dao, provider)
+        val id = engine.startSession(Vibe.PROJECT_DELIVERY, "")
+        provider.answers += StrategyUpdate(watchOut = listOf(WatchOut("Date slipping", "No date was confirmed.", "Can we lock a date?"), WatchOut("Scope creep", "d", "c")))
+        engine.addNote(id, "a"); advanceUntilIdle()
+        val (date, scope) = dao.signals.filter { it.type == SignalType.WATCH_OUT }
+        engine.addNote(id, "b"); advanceUntilIdle()
+        // The model is shown what is on screen by number.
+        assertTrue(provider.userMessages.last().contains("[${date.id}] Date slipping: No date was confirmed."))
+
+        // It retires one, names a number that is not on screen, and repeats itself: only the real one goes.
+        provider.answers += StrategyUpdate(resolvedAlerts = listOf(ResolvedAlert(date.id, " Dana confirmed May 30 "), ResolvedAlert(999, "x"), ResolvedAlert(date.id, "again")))
+        engine.addNote(id, "c"); advanceUntilIdle()
+        val after = dao.signals.filter { it.type == SignalType.WATCH_OUT }.associateBy { it.id }
+        assertTrue(after.getValue(date.id).isDismissed)
+        assertEquals("Dana confirmed May 30", after.getValue(date.id).resolvedHow)
+        assertFalse(after.getValue(scope.id).isDismissed)
+        assertEquals("", after.getValue(scope.id).resolvedHow)
+
+        // One the user already cleared with Got it is not relabelled, and a retired one is never raised again.
+        dao.dismissSignal(scope.id)
+        provider.answers += StrategyUpdate(resolvedAlerts = listOf(ResolvedAlert(scope.id, "")), watchOut = listOf(WatchOut("date slipping", "d", "c")))
+        engine.addNote(id, "d"); advanceUntilIdle()
+        assertEquals("", dao.signals.first { it.id == scope.id }.resolvedHow)
+        assertEquals(2, dao.signals.count { it.type == SignalType.WATCH_OUT })
+        assertTrue(provider.userMessages.last().contains("<alerts_cleared>\n- Date slipping\n- Scope creep"))
+    }
+
+    @Test
+    fun aRetiredAlertWithNoReasonStillSaysItWasSettled() = runTest {
+        val dao = FakeDao(); val provider = FakeProvider()
+        val engine = engine(dao, provider)
+        val id = engine.startSession(Vibe.AUTO, "")
+        provider.answers += StrategyUpdate(watchOut = listOf(WatchOut("Owner unclear", "d", "c")))
+        engine.addNote(id, "a"); advanceUntilIdle()
+        provider.answers += StrategyUpdate(resolvedAlerts = listOf(ResolvedAlert(dao.signals.single().id)))
+        engine.addNote(id, "b"); advanceUntilIdle()
+        assertEquals(MeetingEngine.SETTLED, dao.signals.single().resolvedHow)
+    }
+
+    @Test
+    fun switchingTheTypeMidMeetingChangesTheCoachingFromThenOn() = runTest {
+        val dao = FakeDao(); val provider = FakeProvider()
+        dao.about = app.quickcue.data.AboutMeProfile(role = "Director of Widgets")
+        val engine = engine(dao, provider)
+        val id = engine.startSession(Vibe.AUTO, "")
+        assertTrue(dao.sessions.single().title.startsWith("Meeting \u00b7 "))
+        engine.addNote(id, "a"); advanceUntilIdle()
+        assertTrue(provider.systems.last().contains("Meeting vibe: Auto."))
+        assertTrue(provider.systems.last().contains("Director of Widgets"))
+
+        engine.setType(id, Vibe.PERSONAL)                 // syncs right away, with nothing new said
+        advanceUntilIdle()
+        assertEquals(2, provider.systems.size)
+        assertTrue(provider.systems.last().contains("Meeting vibe: Personal."))
+        assertFalse(provider.systems.last().contains("Director of Widgets"))     // About Me stops being sent
+        assertEquals(Vibe.PERSONAL, dao.sessions.single().vibe)
+        assertTrue(dao.sessions.single().title.startsWith("Personal \u00b7 "))
+
+        engine.setType(id, Vibe.PERSONAL); advanceUntilIdle()                    // same type again: nothing happens
+        assertEquals(2, provider.systems.size)
+
+        engine.setType(id, Vibe.PROFESSIONAL); advanceUntilIdle()
+        assertTrue(provider.systems.last().contains("Meeting vibe: Professional."))
+        assertTrue(provider.systems.last().contains("Director of Widgets"))
+        assertTrue(dao.sessions.single().title.startsWith("Meeting \u00b7 "))
+
+        // A title the app did not write is left alone, and a finished meeting is not synced again.
+        assertEquals("Budget review", MeetingEngine.retitle("Budget review", Vibe.PERSONAL))
+        engine.finish(id); advanceUntilIdle()
+        val calls = provider.systems.size
+        engine.setType(id, Vibe.PROJECT_DELIVERY); advanceUntilIdle()
+        assertEquals(calls, provider.systems.size)
+        assertEquals(Vibe.PROJECT_DELIVERY, dao.sessions.single().vibe)
+    }
+
+    @Test
+    fun fixingWordsAfterTheMeetingEndedDoesNotWakeTheAi() = runTest {
+        val dao = FakeDao(); val provider = FakeProvider()
+        val engine = MeetingEngine(dao, provider, model = { "m" }, scope = this, now = { 1000L })
+        val id = engine.startSession(Vibe.PROJECT_DELIVERY, "", "CHUNK")
+        val ids = engine.addTranscript(id, listOf("Dana: Budget is [[fifteen]] thousand."))
+        advanceUntilIdle()
+        engine.finish(id); advanceUntilIdle()
+        val calls = provider.userMessages.size
+
+        engine.editLine(ids[0], id, "Budget is fifty thousand.")
+        advanceUntilIdle()
+        assertEquals("Dana: Budget is fifty thousand.", dao.segments.single().text)   // fixed, and no correction line added
+        assertEquals(calls, provider.userMessages.size)
+    }
+
+    @Test
+    fun tokenCountsLandOnTheMeetingThatMadeTheCall() = runTest {
+        val dao = FakeDao()
+        val meter = app.quickcue.ai.UsageMeter(dao)
+        val count = app.quickcue.ai.TokenCount("Claude", "claude-opus-5-5", input = 100, output = 20, cacheRead = 3000, cacheWrite = 900)
+        app.quickcue.ai.metered(5) { meter.record(count); meter.record(count) }
+        app.quickcue.ai.metered(5) { meter.record(count.copy(provider = "Gemini", model = "gemini-3.8-flash")) }
+        app.quickcue.ai.metered(6) { meter.record(count) }
+        meter.record(count)                                // outside a meeting (a key test): not counted
+
+        val five = dao.usageOnce(5)
+        assertEquals(2, five.size)
+        val claude = five.first { it.provider == "Claude" }
+        assertEquals(2, claude.calls)
+        assertEquals(200L, claude.inputTokens); assertEquals(40L, claude.outputTokens)
+        assertEquals(6000L, claude.cacheReadTokens); assertEquals(1800L, claude.cacheWriteTokens)
+        assertEquals(1, dao.usageOnce(6).single().calls)
+        assertEquals(3, dao.usage.size)
     }
 }

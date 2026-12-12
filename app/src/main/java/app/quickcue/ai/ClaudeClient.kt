@@ -1,6 +1,7 @@
 package app.quickcue.ai
 
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
@@ -11,6 +12,7 @@ import kotlinx.serialization.json.putJsonArray
 import kotlinx.serialization.json.putJsonObject
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
+import kotlinx.serialization.json.longOrNull
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.util.concurrent.TimeUnit
@@ -22,6 +24,8 @@ class ClaudeClient(
     private val keyProvider: suspend () -> String?,
     private val baseUrl: String = "https://api.anthropic.com",
     http: OkHttpClient = OkHttpClient(),
+    /** Told what each answered request used, for the cost estimate on the summary. */
+    private val onUsage: suspend (TokenCount) -> Unit = {},
 ) : StrategistProvider {
 
     private val http = http.newBuilder()
@@ -110,6 +114,20 @@ class ClaudeClient(
             Strategist.json.parseToJsonElement(text).jsonObject
         } catch (e: Exception) {
             throw AiError.BadResponse("The AI service sent an unreadable reply.")
+        }
+        root["usage"]?.let { it as? JsonObject }?.let { usage ->
+            fun count(name: String) = (usage[name] as? JsonPrimitive)?.longOrNull ?: 0L
+            onUsage(
+                TokenCount(
+                    provider = Pricing.CLAUDE,
+                    // A fallback can answer with a different model than the one asked for; bill the one that answered.
+                    model = root["model"]?.jsonPrimitive?.contentOrNull ?: model,
+                    input = count("input_tokens"),
+                    output = count("output_tokens"),
+                    cacheRead = count("cache_read_input_tokens"),
+                    cacheWrite = count("cache_creation_input_tokens"),
+                )
+            )
         }
         when (root["stop_reason"]?.jsonPrimitive?.contentOrNull) {
             "refusal" -> throw AiError.Refused()

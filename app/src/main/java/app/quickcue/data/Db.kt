@@ -19,37 +19,41 @@ import kotlinx.coroutines.flow.Flow
 // without a schema migration.
 
 object Vibe {
-    const val EXEC_VISIBILITY = "EXEC_VISIBILITY"
+    /** Work on one project: the user's own deliverables, scope, owners and dates. */
     const val PROJECT_DELIVERY = "PROJECT_DELIVERY"
-    const val DYNAMIC_1ON1 = "DYNAMIC_1ON1"
+    /** Any other work conversation: team and status meetings, one-on-ones, trainings, all-hands. */
+    const val PROFESSIONAL = "PROFESSIONAL"
     /** Not a work meeting: a casual conversation, or the user thinking out loud alone. */
     const val PERSONAL = "PERSONAL"
-    /** Status, department and touch-base meetings: how the team works, not one project. */
-    const val TEAM = "TEAM"
-    /** A training, all-hands or other large session where the user mostly listens. */
-    const val GROUP = "GROUP"
     /** No type picked, which is the default and what Quick start uses: the AI works it out from what is said. */
     const val AUTO = "AUTO"
 
-    /** The types offered when starting. EXEC_VISIBILITY is kept only so older meetings still read correctly. */
-    val all = listOf(AUTO, PROJECT_DELIVERY, TEAM, GROUP, DYNAMIC_1ON1, PERSONAL)
-    fun label(v: String) = when (v) {
-        EXEC_VISIBILITY -> "Exec Visibility"
+    // Types from earlier versions. Meetings saved with them now read as Professional.
+    const val EXEC_VISIBILITY = "EXEC_VISIBILITY"
+    const val DYNAMIC_1ON1 = "DYNAMIC_1ON1"
+    const val TEAM = "TEAM"
+    const val GROUP = "GROUP"
+
+    /** The types the user can pick, before or during a meeting. Picking none means AUTO. */
+    val all = listOf(PROJECT_DELIVERY, PROFESSIONAL, PERSONAL)
+
+    /** Folds the types of earlier versions into today's three (or AUTO). */
+    fun normalize(v: String) = when (v) {
+        PROJECT_DELIVERY, PERSONAL, AUTO -> v
+        else -> PROFESSIONAL
+    }
+    fun label(v: String) = when (normalize(v)) {
         PROJECT_DELIVERY -> "Project"
-        TEAM -> "Team"
-        GROUP -> "Group"
         PERSONAL -> "Personal"
         AUTO -> "Auto"
-        else -> "1:1"
+        else -> "Professional"
     }
     /** One line under the chips saying what the type is for. */
-    fun blurb(v: String) = when (v) {
-        AUTO -> "No need to choose. QuickCue works out what kind of conversation it is as it goes."
-        PROJECT_DELIVERY -> "Work on a specific project: scope, owners, dates and what is blocked."
-        TEAM -> "Status, department and touch-base meetings: how the team works, not one project."
-        GROUP -> "Trainings, all-hands and large sessions where you mostly listen. Keeps takeaways and your to-dos."
-        PERSONAL -> "A note to self, thinking out loud, or a conversation outside work. Keeps where you landed and your to-dos."
-        else -> "You and one other person: what they really think and what they expect of you."
+    fun blurb(v: String) = when (normalize(v)) {
+        AUTO -> "Nothing picked: QuickCue works out what kind of conversation it is as it goes. You can switch during the meeting."
+        PROJECT_DELIVERY -> "Work on a specific project: your deliverables, scope, owners, dates and what is blocked."
+        PERSONAL -> "A note to self, thinking out loud, or a conversation outside work. Leaves your About Me out."
+        else -> "Any other work conversation: team and status meetings, 1:1s, trainings. Follows your brief and talking points."
     }
 }
 
@@ -65,9 +69,9 @@ object LedgerCategory {
     val all = listOf(DECISION, MY_PROMISE, OTHERS_PROMISE)
     /** Section titles. A personal session has no meeting-room promises, so it gets plainer ones. */
     fun label(c: String, vibe: String = "") = when (c) {
-        DECISION -> when (vibe) { Vibe.PERSONAL -> "Where I Landed"; Vibe.GROUP -> "Key Takeaways"; else -> "Decisions Made" }
-        MY_PROMISE -> if (vibe == Vibe.PERSONAL || vibe == Vibe.GROUP) "My To-Dos" else "What I Promised"
-        else -> when (vibe) { Vibe.PERSONAL -> "What Others Will Do"; Vibe.GROUP -> "What They Will Provide"; else -> "What Others Promised Me" }
+        DECISION -> if (vibe == Vibe.PERSONAL) "Where I Landed" else "Decisions Made"
+        MY_PROMISE -> if (vibe == Vibe.PERSONAL) "My To-Dos" else "What I Promised"
+        else -> if (vibe == Vibe.PERSONAL) "What Others Will Do" else "What Others Promised Me"
     }
 }
 
@@ -130,6 +134,23 @@ data class SignalItem(
     val suggestedCounter: String = "",
     val isDismissed: Boolean = false,
     val createdAt: Long,
+    /** For a Watch Out the AI took off the screen because the meeting settled it: how, in a few words. */
+    @ColumnInfo(defaultValue = "") val resolvedHow: String = "",
+)
+
+/** Tokens one model used for one meeting, added up from the counts each API response reports. */
+@Entity(primaryKeys = ["sessionId", "provider", "model"])
+data class ApiUsage(
+    val sessionId: Long,
+    val provider: String,
+    val model: String,
+    val calls: Int = 0,
+    /** Input billed at the normal rate (for Claude this excludes cached input). */
+    val inputTokens: Long = 0,
+    val cacheReadTokens: Long = 0,
+    val cacheWriteTokens: Long = 0,
+    /** Everything billed as output, including thinking. */
+    val outputTokens: Long = 0,
 )
 
 @Entity(indices = [Index("sessionId")])
@@ -216,6 +237,9 @@ interface QuickCueDao {
     @Query("UPDATE SignalItem SET isDismissed = 1 WHERE id = :id")
     suspend fun dismissSignal(id: Long)
 
+    @Query("UPDATE SignalItem SET isDismissed = 1, resolvedHow = :how WHERE id = :id")
+    suspend fun resolveSignal(id: Long, how: String)
+
     @Query("DELETE FROM SignalItem WHERE id IN (:ids)")
     suspend fun deleteSignals(ids: List<Long>)
 
@@ -247,14 +271,24 @@ interface QuickCueDao {
 
     @Insert
     suspend fun insertQa(entry: PrivateQaEntry): Long
+
+    // API usage
+    @Query("SELECT * FROM ApiUsage WHERE sessionId = :sessionId ORDER BY provider, model")
+    fun usage(sessionId: Long): Flow<List<ApiUsage>>
+
+    @Query("SELECT * FROM ApiUsage WHERE sessionId = :sessionId ORDER BY provider, model")
+    suspend fun usageOnce(sessionId: Long): List<ApiUsage>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun saveUsage(row: ApiUsage)
 }
 
 @Database(
     entities = [
         AboutMeProfile::class, MeetingSession::class, LiveTruthItem::class,
-        SignalItem::class, TranscriptSegment::class, PrivateQaEntry::class,
+        SignalItem::class, TranscriptSegment::class, PrivateQaEntry::class, ApiUsage::class,
     ],
-    version = 2,
+    version = 3,
     exportSchema = true,
 )
 abstract class QuickCueDb : RoomDatabase() {
@@ -266,6 +300,18 @@ abstract class QuickCueDb : RoomDatabase() {
             override fun migrate(db: SupportSQLiteDatabase) {
                 db.execSQL("ALTER TABLE TranscriptSegment ADD COLUMN speakerLocked INTEGER NOT NULL DEFAULT 0")
                 db.execSQL("ALTER TABLE PrivateQaEntry ADD COLUMN savedNote TEXT NOT NULL DEFAULT ''")
+            }
+        }
+
+        /** Adds how a Watch Out was settled and the per-meeting API usage table. */
+        val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE SignalItem ADD COLUMN resolvedHow TEXT NOT NULL DEFAULT ''")
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS ApiUsage (sessionId INTEGER NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL, " +
+                        "calls INTEGER NOT NULL, inputTokens INTEGER NOT NULL, cacheReadTokens INTEGER NOT NULL, " +
+                        "cacheWriteTokens INTEGER NOT NULL, outputTokens INTEGER NOT NULL, PRIMARY KEY(sessionId, provider, model))"
+                )
             }
         }
     }
