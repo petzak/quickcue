@@ -1,0 +1,222 @@
+package app.quickcue.data
+
+import androidx.room.Dao
+import androidx.room.Database
+import androidx.room.Entity
+import androidx.room.Index
+import androidx.room.Insert
+import androidx.room.OnConflictStrategy
+import androidx.room.PrimaryKey
+import androidx.room.Query
+import androidx.room.RoomDatabase
+import androidx.room.Update
+import kotlinx.coroutines.flow.Flow
+
+// Enum-like values are stored as plain strings so a later app version can add values
+// without a schema migration.
+
+object Vibe {
+    const val EXEC_VISIBILITY = "EXEC_VISIBILITY"
+    const val PROJECT_DELIVERY = "PROJECT_DELIVERY"
+    const val DYNAMIC_1ON1 = "DYNAMIC_1ON1"
+    val all = listOf(EXEC_VISIBILITY, PROJECT_DELIVERY, DYNAMIC_1ON1)
+    fun label(v: String) = when (v) {
+        EXEC_VISIBILITY -> "Exec Visibility"
+        PROJECT_DELIVERY -> "Project Delivery"
+        else -> "Dynamic 1-on-1"
+    }
+}
+
+object SessionStatus {
+    const val ACTIVE = "ACTIVE"
+    const val COMPLETED = "COMPLETED"
+}
+
+object LedgerCategory {
+    const val DECISION = "DECISION"
+    const val MY_PROMISE = "MY_PROMISE"
+    const val OTHERS_PROMISE = "OTHERS_PROMISE"
+    val all = listOf(DECISION, MY_PROMISE, OTHERS_PROMISE)
+    fun label(c: String) = when (c) {
+        DECISION -> "Decisions Made"
+        MY_PROMISE -> "What I Promised"
+        else -> "What Others Promised Me"
+    }
+}
+
+object SignalType {
+    const val ASK_NEXT = "ASK_NEXT"
+    const val WATCH_OUT = "WATCH_OUT"
+}
+
+@Entity
+data class AboutMeProfile(
+    @PrimaryKey val id: Int = 1,
+    val role: String = "",
+    val activeProjects: String = "",
+    val managerAndStakeholders: String = "",
+    val personalGoals: String = "",
+    val redLines: String = "",
+    val rawMarkdown: String = "",
+    val updatedAt: Long = 0,
+) {
+    val isEmpty: Boolean
+        get() = listOf(role, activeProjects, managerAndStakeholders, personalGoals, redLines, rawMarkdown)
+            .all { it.isBlank() }
+}
+
+@Entity
+data class MeetingSession(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val title: String,
+    val vibe: String,
+    val briefMarkdown: String,
+    val providerUsed: String,
+    val captureMode: String,
+    val startedAt: Long,
+    val endedAt: Long? = null,
+    val audioFilePath: String? = null,
+    val status: String = SessionStatus.ACTIVE,
+)
+
+@Entity(indices = [Index("sessionId"), Index(value = ["sessionId", "stableKey"], unique = true)])
+data class LiveTruthItem(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val sessionId: Long,
+    val stableKey: String,
+    val category: String,
+    val text: String,
+    val previousText: String? = null,
+    val owner: String = "",
+    val dueDate: String = "",
+    val isCompleted: Boolean = false,
+    val updatedAt: Long,
+)
+
+@Entity(indices = [Index("sessionId")])
+data class SignalItem(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val sessionId: Long,
+    val type: String,
+    val title: String,
+    val detail: String = "",
+    val suggestedCounter: String = "",
+    val isDismissed: Boolean = false,
+    val createdAt: Long,
+)
+
+@Entity(indices = [Index("sessionId")])
+data class TranscriptSegment(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val sessionId: Long,
+    val text: String,
+    val source: String = "NOTE",
+    val createdAt: Long,
+    /** False until an AI sync that included this segment has succeeded. */
+    val isSynced: Boolean = false,
+)
+
+@Entity(indices = [Index("sessionId")])
+data class PrivateQaEntry(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val sessionId: Long,
+    val question: String,
+    val answer: String,
+    val createdAt: Long,
+)
+
+@Dao
+interface QuickCueDao {
+    // About me
+    @Query("SELECT * FROM AboutMeProfile WHERE id = 1")
+    fun aboutMe(): Flow<AboutMeProfile?>
+
+    @Query("SELECT * FROM AboutMeProfile WHERE id = 1")
+    suspend fun aboutMeOnce(): AboutMeProfile?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun saveAboutMe(profile: AboutMeProfile)
+
+    // Sessions
+    @Insert
+    suspend fun insertSession(session: MeetingSession): Long
+
+    @Update
+    suspend fun updateSession(session: MeetingSession)
+
+    @Query("SELECT * FROM MeetingSession WHERE id = :id")
+    fun session(id: Long): Flow<MeetingSession?>
+
+    @Query("SELECT * FROM MeetingSession WHERE id = :id")
+    suspend fun sessionOnce(id: Long): MeetingSession?
+
+    @Query("SELECT * FROM MeetingSession WHERE status = 'ACTIVE' ORDER BY startedAt DESC LIMIT 1")
+    fun activeSession(): Flow<MeetingSession?>
+
+    @Query("SELECT * FROM MeetingSession WHERE status = 'COMPLETED' ORDER BY startedAt DESC LIMIT :limit")
+    fun recentSessions(limit: Int): Flow<List<MeetingSession>>
+
+    // Ledger
+    @Query("SELECT * FROM LiveTruthItem WHERE sessionId = :sessionId ORDER BY id")
+    fun ledger(sessionId: Long): Flow<List<LiveTruthItem>>
+
+    @Query("SELECT * FROM LiveTruthItem WHERE sessionId = :sessionId ORDER BY id")
+    suspend fun ledgerOnce(sessionId: Long): List<LiveTruthItem>
+
+    @Insert
+    suspend fun insertLedger(item: LiveTruthItem): Long
+
+    @Update
+    suspend fun updateLedger(item: LiveTruthItem)
+
+    @Query("DELETE FROM LiveTruthItem WHERE id = :id")
+    suspend fun deleteLedger(id: Long)
+
+    // Signals
+    @Query("SELECT * FROM SignalItem WHERE sessionId = :sessionId ORDER BY id")
+    fun signals(sessionId: Long): Flow<List<SignalItem>>
+
+    @Query("SELECT * FROM SignalItem WHERE sessionId = :sessionId ORDER BY id")
+    suspend fun signalsOnce(sessionId: Long): List<SignalItem>
+
+    @Insert
+    suspend fun insertSignal(item: SignalItem): Long
+
+    @Query("UPDATE SignalItem SET isDismissed = 1 WHERE id = :id")
+    suspend fun dismissSignal(id: Long)
+
+    @Query("DELETE FROM SignalItem WHERE id IN (:ids)")
+    suspend fun deleteSignals(ids: List<Long>)
+
+    // Transcript
+    @Query("SELECT * FROM TranscriptSegment WHERE sessionId = :sessionId ORDER BY id")
+    fun transcript(sessionId: Long): Flow<List<TranscriptSegment>>
+
+    @Query("SELECT * FROM TranscriptSegment WHERE sessionId = :sessionId ORDER BY id")
+    suspend fun transcriptOnce(sessionId: Long): List<TranscriptSegment>
+
+    @Insert
+    suspend fun insertSegment(segment: TranscriptSegment): Long
+
+    @Query("UPDATE TranscriptSegment SET isSynced = 1 WHERE id IN (:ids)")
+    suspend fun markSynced(ids: List<Long>)
+
+    // Private Q&A
+    @Query("SELECT * FROM PrivateQaEntry WHERE sessionId = :sessionId ORDER BY id")
+    fun qa(sessionId: Long): Flow<List<PrivateQaEntry>>
+
+    @Insert
+    suspend fun insertQa(entry: PrivateQaEntry): Long
+}
+
+@Database(
+    entities = [
+        AboutMeProfile::class, MeetingSession::class, LiveTruthItem::class,
+        SignalItem::class, TranscriptSegment::class, PrivateQaEntry::class,
+    ],
+    version = 1,
+    exportSchema = true,
+)
+abstract class QuickCueDb : RoomDatabase() {
+    abstract fun dao(): QuickCueDao
+}
