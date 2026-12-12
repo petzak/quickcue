@@ -1,5 +1,6 @@
 package app.quickcue
 
+import app.quickcue.ai.Agent
 import app.quickcue.ai.AiError
 import app.quickcue.ai.AskNext
 import app.quickcue.ai.LedgerOp
@@ -15,6 +16,7 @@ import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.JsonObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -38,6 +40,19 @@ class MeetingEngineTest {
             }
         }
         override suspend fun ask(model: String, system: String, user: String) = "Say: let's confirm the date."
+
+        /** Chat and speaker-review requests, each as (is it a speaker review?, user message). */
+        val structuredCalls = mutableListOf<Pair<Boolean, String>>()
+        val chatAnswers = ArrayDeque<Any>()      // JSON text or a Throwable
+        val reviewAnswers = ArrayDeque<Any>()
+        override suspend fun structured(model: String, system: String, user: String, schema: JsonObject, maxTokens: Int): String {
+            val review = schema == Agent.reviewSchema
+            structuredCalls += review to user
+            val a = (if (review) reviewAnswers else chatAnswers).removeFirstOrNull()
+                ?: if (review) """{"fixes":[]}""" else """{"reply":"Say: let's confirm the date."}"""
+            if (a is Throwable) throw a
+            return a as String
+        }
         override suspend fun test(model: String) = "ok"
     }
 
@@ -279,6 +294,39 @@ class MeetingEngineTest {
     }
 
     @Test
+    fun attendeeNamesAreReadFromAHeadingWithGroupsAndRoles() {
+        val brief = """
+            # Rollout sync
+
+            ## Attendees & Roles (invite)
+            Acme:
+            - **Dana Li** - organizer, owns the launch date
+            - Sam O'Neil - finance; Priya Shah - support (joining late)
+            - Possible: Ana Ruiz, Bo Chen (declined)
+
+            Vendor:
+            - Lee Wong – account lead
+            - me
+
+            ## Key terms
+            - Pilot - first ten sites
+            - Go Live - end of May
+        """.trimIndent()
+        assertEquals(
+            listOf("Dana Li", "Sam O'Neil", "Priya Shah", "Ana Ruiz", "Bo Chen", "Lee Wong"),
+            MeetingEngine.attendeeNames(brief),
+        )
+    }
+
+    @Test
+    fun voicesWithoutANameAreRecognized() {
+        listOf("Speaker 1", "speaker2", "Speaker", "Unknown", "Unknown speaker", "Unidentified", "Voice 3").forEach {
+            assertTrue(it, MeetingEngine.isUnnamed(it))
+        }
+        listOf("Dana", "Me", "Speaker Jones", "Dana Li").forEach { assertFalse(it, MeetingEngine.isUnnamed(it)) }
+    }
+
+    @Test
     fun privateQuestionIsAnsweredAndSaved() = runTest {
         val dao = FakeDao(); val provider = FakeProvider()
         val engine = engine(dao, provider)
@@ -286,6 +334,162 @@ class MeetingEngineTest {
         val answer = engine.askPrivately(id, " What should I say? ").getOrThrow()
         assertEquals("Say: let's confirm the date.", answer)
         assertEquals("What should I say?", dao.qa.single().question)
+        assertEquals("", dao.qa.single().savedNote)
+        assertTrue(provider.structuredCalls.single().second.contains("<message>\nWhat should I say?\n</message>"))
         assertFalse(engine.state.value.asking)
+    }
+
+    @Test
+    fun aNoteToSelfIsSavedNotAnsweredAndShownToTheStrategistFromThenOn() = runTest {
+        val dao = FakeDao(); val provider = FakeProvider()
+        val engine = engine(dao, provider)
+        val id = engine.startSession(Vibe.PROJECT_DELIVERY, "")
+        provider.chatAnswers += """{"reply":"","note":"Send Dana the revised deck after this call."}"""
+        assertEquals("Saved.", engine.askPrivately(id, "note to self: send dana revised deck after").getOrThrow())
+        assertEquals("Send Dana the revised deck after this call.", dao.qa.single().savedNote)
+
+        engine.addNote(id, "Dana: next topic")
+        advanceUntilIdle()
+        assertTrue(provider.userMessages.last().contains("<user_notes>\n- Send Dana the revised deck after this call.\n</user_notes>"))
+        // The next chat message sees it too.
+        engine.askPrivately(id, "what did I note?")
+        assertTrue(provider.structuredCalls.last().second.contains("<my_notes>\n- Send Dana the revised deck after this call.\n</my_notes>"))
+    }
+
+    @Test
+    fun chatCorrectionsFixSpeakersWordsAndSkipQuestions() = runTest {
+        val dao = FakeDao(); val provider = FakeProvider()
+        val engine = MeetingEngine(dao, provider, model = { "m" }, scope = this, now = { 1000L })
+        val id = engine.startSession(Vibe.PROJECT_DELIVERY, "", "CHUNK")
+        provider.answers += StrategyUpdate(askNext = listOf(AskNext("Who owns the budget?"), AskNext("When is the Castro date?")))
+        val ids = engine.addTranscript(id, listOf("Speaker 2: The Castro date moved.", "Dana: Thanks, castro noted. Castros are common.", "Speaker 2: Sure."))
+        advanceUntilIdle()
+
+        provider.chatAnswers += """{"reply":"Fixed.","note":"",
+            "renameSpeakers":[{"from":"speaker 2","to":"Sam"}],
+            "lineSpeakers":[{"line":${ids[1]},"speaker":"Me"},{"line":9999,"speaker":"Nobody"}],
+            "fixWords":[{"wrong":"Castro","right":"Kestrel"}],
+            "skipQuestions":[2,2,7]}"""
+        val chat = engine.askPrivately(id, "Speaker 2 is Sam, the second line was me, it's Kestrel not Castro, skip question 2").getOrThrow()
+        advanceUntilIdle()
+
+        // The agent was shown numbered lines and numbered questions to point at.
+        val sent = provider.structuredCalls.first { !it.first }.second
+        assertTrue(sent.contains("[${ids[0]}] Speaker 2: The Castro date moved."))
+        assertTrue(sent.contains("<questions_on_screen>\n1. Who owns the budget?\n2. When is the Castro date?"))
+
+        val spoken = dao.segments.filter { it.source == MeetingEngine.SOURCE_AUDIO }
+        assertEquals(listOf("Sam: The Kestrel date moved.", "Me: Thanks, Kestrel noted. Castros are common.", "Sam: Sure."), spoken.map { it.text })
+        assertEquals(listOf(false, true, false), spoken.map { it.speakerLocked })       // only the line the user pointed at is locked
+        assertEquals(listOf("Who owns the budget?"), dao.signals.filter { !it.isDismissed }.map { it.title })
+        assertEquals(
+            "Fixed.\nRenamed speaker 2 to Sam on 2 lines.\nChanged the speaker on 1 line.\nChanged \"Castro\" to \"Kestrel\" on 2 lines.\nSkipped 1 question.",
+            chat,
+        )
+        assertEquals(chat, dao.qa.single().answer)
+        // The strategist is told, so cards and ledger follow.
+        assertTrue(provider.userMessages.last().contains("\"Castro\" was misheard and should read \"Kestrel\""))
+        assertTrue(provider.userMessages.last().contains("the speaker shown as \"speaker 2\" is Sam"))
+    }
+
+    @Test
+    fun aFailedChatMessageSavesNothing() = runTest {
+        val dao = FakeDao(); val provider = FakeProvider()
+        val engine = engine(dao, provider)
+        val id = engine.startSession(Vibe.PROJECT_DELIVERY, "")
+        provider.chatAnswers += AiError.Offline()
+        assertTrue(engine.askPrivately(id, "note: x").isFailure)
+        provider.chatAnswers += "not json"
+        assertTrue(engine.askPrivately(id, "note: x").exceptionOrNull() is AiError.BadResponse)
+        assertTrue(dao.qa.isEmpty())
+        assertFalse(engine.state.value.asking)
+    }
+
+    private fun TestScope.smartEngine(dao: FakeDao, provider: FakeProvider, clock: () -> Long = { 1000L }) =
+        MeetingEngine(dao, provider, model = { "m" }, scope = this, now = clock, smartSpeakers = { true }, reviewIntervalMs = 60_000)
+
+    @Test
+    fun afterANameIsCorrectedTheWholeConversationIsRechecked() = runTest {
+        val dao = FakeDao(); val provider = FakeProvider()
+        val engine = smartEngine(dao, provider)
+        val id = engine.startSession(Vibe.PROJECT_DELIVERY, "Attendees: Dana, Sam", "CHUNK")
+        val ids = engine.addTranscript(
+            id,
+            listOf("Dana: Sam, do you have the timing?", "Dana: Yes, end of May.", "Speaker 1: Great.", "Dana: I will send the plan.", "Speaker 3: Okay."),
+        )
+        advanceUntilIdle()
+        provider.structuredCalls.clear()
+
+        engine.relabelLine(ids[3], id, "Me")                  // the user fixes one line by hand
+        provider.reviewAnswers += """{"fixes":[
+            {"line":${ids[1]},"speaker":"Sam"},
+            {"line":${ids[2]},"speaker":"Me"},
+            {"line":${ids[3]},"speaker":"Dana"},
+            {"line":${ids[4]},"speaker":" "},
+            {"line":424242,"speaker":"Sam"}]}"""
+        advanceUntilIdle()
+
+        val (isReview, sent) = provider.structuredCalls.single()
+        assertTrue(isReview)
+        assertTrue(sent.contains("[${ids[3]}]\u2713 Me: I will send the plan."))      // marked as set by the user
+        assertTrue(sent.contains("[${ids[0]}] Dana: Sam, do you have the timing?"))
+        assertEquals(
+            listOf("Dana: Sam, do you have the timing?", "Sam: Yes, end of May.", "Me: Great.", "Me: I will send the plan.", "Speaker 3: Okay."),
+            dao.segments.map { it.text },
+        )
+        // The line the user set stays locked and unchanged; automatic fixes lock nothing.
+        assertEquals(listOf(false, false, false, true, false), dao.segments.map { it.speakerLocked })
+    }
+
+    @Test
+    fun aRenameIsRememberedSoTheReviewNeverBringsTheOldLabelBack() = runTest {
+        val dao = FakeDao(); val provider = FakeProvider()
+        val engine = smartEngine(dao, provider)
+        val id = engine.startSession(Vibe.PROJECT_DELIVERY, "", "CHUNK")
+        val ids = engine.addTranscript(id, listOf("Speaker 1: Hello.", "Dana: Hi.", "Dana: I agree with myself."))
+        advanceUntilIdle()
+        provider.structuredCalls.clear()
+
+        engine.renameSpeaker(id, "Speaker 1", "Sam")
+        provider.reviewAnswers += """{"fixes":[{"line":${ids[2]},"speaker":"Speaker 1"}]}"""
+        advanceUntilIdle()
+
+        assertEquals(listOf("Sam: Hello.", "Dana: Hi.", "Sam: I agree with myself."), dao.segments.take(3).map { it.text })
+        val sent = provider.structuredCalls.single { it.first }.second
+        assertTrue(sent.contains("<user_corrections>\n- Correction: the speaker shown as \"Speaker 1\" is Sam."))
+    }
+
+    @Test
+    fun newSpeechIsRecheckedAboutOnceAMinuteAndFailuresAreSilent() = runTest {
+        val dao = FakeDao(); val provider = FakeProvider()
+        var t = 100_000L
+        val engine = smartEngine(dao, provider) { t }
+        val id = engine.startSession(Vibe.PROJECT_DELIVERY, "", "CHUNK")
+
+        engine.addTranscript(id, listOf("Dana: One.", "Sam: Two."))
+        advanceUntilIdle()
+        assertEquals(1, provider.structuredCalls.count { it.first })
+        t += 30_000
+        engine.addTranscript(id, listOf("Dana: Three."))
+        advanceUntilIdle()
+        assertEquals(1, provider.structuredCalls.count { it.first })          // too soon
+        t += 31_000
+        provider.reviewAnswers += AiError.Timeout()
+        engine.addTranscript(id, listOf("Dana: Four."))
+        advanceUntilIdle()
+        assertEquals(2, provider.structuredCalls.count { it.first })
+        assertNull(engine.state.value.banner)
+        assertEquals(4, dao.segments.size)
+    }
+
+    @Test
+    fun smartSpeakerNamesCanBeTurnedOff() = runTest {
+        val dao = FakeDao(); val provider = FakeProvider()
+        val engine = MeetingEngine(dao, provider, model = { "m" }, scope = this, now = { 1000L }, smartSpeakers = { false })
+        val id = engine.startSession(Vibe.PROJECT_DELIVERY, "", "CHUNK")
+        engine.addTranscript(id, listOf("Speaker 1: Hello.", "Dana: Hi."))
+        engine.renameSpeaker(id, "Speaker 1", "Sam")
+        advanceUntilIdle()
+        assertTrue(provider.structuredCalls.isEmpty())
     }
 }

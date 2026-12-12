@@ -44,7 +44,9 @@ class ChunkCutter(
             frames = 0; quietRun = 0
             return Decision.CUT_SILENT
         }
-        val atPause = frames >= minFrames && quietRun >= PAUSE_FRAMES
+        // Early in the window wait for a sentence-sized pause; later settle for a gap between words.
+        val pauseNeeded = if (frames < (minFrames + maxFrames) / 2) SENTENCE_PAUSE_FRAMES else PAUSE_FRAMES
+        val atPause = frames >= minFrames && quietRun >= pauseNeeded
         // Someone spoke and the room then went quiet: send now rather than wait for the minimum length.
         val wentQuiet = speechFrames >= minSpeechFrames && quietRun >= LONG_PAUSE_FRAMES
         if (!atPause && !wentQuiet && frames < maxFrames) return Decision.CONTINUE
@@ -66,8 +68,10 @@ class ChunkCutter(
         const val MAX_FLOOR = 2500.0
         const val SPEECH_RATIO = 2.5
         const val MIN_SPEECH_RMS = 90.0
-        /** Two quiet frames in a row (200 ms) count as a pause. */
+        /** Two quiet frames in a row (200 ms): a gap between words. */
         const val PAUSE_FRAMES = 2
+        /** Four quiet frames (400 ms): more likely the end of a sentence, so lines are not split mid-thought. */
+        const val SENTENCE_PAUSE_FRAMES = 4
         /** Three seconds of quiet after speech ends the piece early. */
         const val LONG_PAUSE_FRAMES = 30
         /** Two seconds of pure silence are discarded at a time. */

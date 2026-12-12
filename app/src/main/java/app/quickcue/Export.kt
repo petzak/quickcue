@@ -28,6 +28,8 @@ object Export {
         signals: List<SignalItem>,
         qa: List<PrivateQaEntry>,
         transcript: List<TranscriptSegment>,
+        includePrivate: Boolean = true,
+        includeTranscript: Boolean = true,
     ): String = buildString {
         val date = SimpleDateFormat("EEE, MMM d yyyy, h:mm a", Locale.getDefault()).format(Date(session.startedAt))
         appendLine("# ${session.title}")
@@ -58,11 +60,19 @@ object Export {
             appendLine()
             alerts.forEach { appendLine("- **${it.title}**: ${it.detail}") }
         }
-        if (qa.isNotEmpty()) {
+        val notes = if (includePrivate) qa.filter { it.savedNote.isNotBlank() } else emptyList()
+        if (notes.isNotEmpty()) {
+            appendLine()
+            appendLine("## My Notes")
+            appendLine()
+            notes.forEach { appendLine("- ${it.savedNote}") }
+        }
+        val asked = if (includePrivate) qa.filter { it.savedNote.isBlank() } else emptyList()
+        if (asked.isNotEmpty()) {
             appendLine()
             appendLine("## Private Q&A")
             appendLine()
-            qa.forEach {
+            asked.forEach {
                 appendLine("**Q:** ${it.question}")
                 appendLine()
                 appendLine("**A:** ${it.answer}")
@@ -75,11 +85,13 @@ object Export {
             appendLine()
             appendLine(session.briefMarkdown)
         }
-        if (transcript.isNotEmpty()) {
+        // Correction notes are instructions to the AI, not part of what was said.
+        val said = transcript.filter { it.source != MeetingEngine.SOURCE_CORRECTION }
+        if (includeTranscript && said.isNotEmpty()) {
             appendLine()
             appendLine("## Transcript")
             appendLine()
-            transcript.forEach { appendLine(Unclear.forExport(it.text)); appendLine() }
+            said.forEach { appendLine(Unclear.forExport(it.text)); appendLine() }
         }
     }.trimEnd() + "\n"
 }

@@ -9,18 +9,22 @@ import app.quickcue.ai.StrategistProvider
 import app.quickcue.ai.StrategyUpdate
 import app.quickcue.ai.TranscribeRequest
 import app.quickcue.ai.Transcriber
+import app.quickcue.audio.AutoStop
 import app.quickcue.audio.Listener
 import app.quickcue.audio.Pcm
 import app.quickcue.audio.Wav
 import app.quickcue.data.CaptureMode
 import app.quickcue.data.Vibe
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.json.JsonObject
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -52,9 +56,12 @@ class ListenerTest {
     private class FakeTranscriber : Transcriber {
         val requests = CopyOnWriteArrayList<TranscribeRequest>()
         val failures = ArrayDeque<AiError>()
+        /** When set, every request waits here before it is answered, like a slow connection. */
+        @Volatile var gate: CompletableDeferred<Unit>? = null
         override suspend fun transcribe(request: TranscribeRequest): List<SpokenSegment> {
             failures.removeFirstOrNull()?.let { throw it }
             requests += request
+            gate?.await()
             return listOf(SpokenSegment(if (requests.size == 1) "Dana" else "Me", "piece ${requests.size}"))
         }
         override suspend fun test() = "ok"
@@ -63,6 +70,7 @@ class ListenerTest {
     private val noAi = object : StrategistProvider {
         override suspend fun sync(model: String, system: String, user: String) = StrategyUpdate()
         override suspend fun ask(model: String, system: String, user: String) = ""
+        override suspend fun structured(model: String, system: String, user: String, schema: JsonObject, maxTokens: Int) = "{}"
         override suspend fun test(model: String) = ""
     }
 
@@ -115,14 +123,14 @@ class ListenerTest {
         assertEquals(2, transcriber.requests.size)
         val (first, second) = transcriber.requests
         assertNull(first.contextAudioWav)
-        // Piece 1 is the 22 s of speech plus the 0.2 s pause that triggered the cut.
-        assertEquals(Wav.HEADER_BYTES + 222 * Pcm.FRAME_BYTES, first.newAudioWav.size)
+        // Piece 1 is the 22 s of speech plus the 0.4 s sentence pause that triggered the cut.
+        assertEquals(Wav.HEADER_BYTES + 224 * Pcm.FRAME_BYTES, first.newAudioWav.size)
         assertEquals("RIFF", String(first.newAudioWav, 0, 4))
-        // Piece 2 hears piece 1 again, with its labels, so voices keep the same names.
+        // Piece 2 hears piece 1 again (it is under 30 s, so all of it), with its labels, so voices keep the same names.
         assertNotNull(second.contextAudioWav)
         assertEquals(first.newAudioWav.size, second.contextAudioWav!!.size)
         // The 12 s of silence was dropped: piece 2 is the 20 s of speech plus under 2 s of lead-in.
-        assertTrue(second.newAudioWav.size <= Wav.HEADER_BYTES + 222 * Pcm.FRAME_BYTES)
+        assertTrue(second.newAudioWav.size <= Wav.HEADER_BYTES + 224 * Pcm.FRAME_BYTES)
         assertEquals("Dana: piece 1", second.contextTranscript)
         assertEquals(listOf("Dana"), second.knownSpeakers)
         assertTrue(second.hints.contains("Attendees: Dana"))
@@ -140,6 +148,133 @@ class ListenerTest {
 
         val end = listener.state.value
         assertFalse(end.active); assertFalse(end.recording); assertEquals(0, end.backlog); assertNull(end.problem)
+    }
+
+    /** 90 s of talking with a breath every half minute is three pieces. The transcriber is slow, so they pile up. */
+    private suspend fun slowMeeting(transcriber: FakeTranscriber, listener: Listener, engine: MeetingEngine): Long {
+        shadowOf(context).grantPermissions(Manifest.permission.RECORD_AUDIO)
+        simulateMic(List(3) { listOf(29 to true, 1 to false) }.flatten())
+        transcriber.gate = CompletableDeferred()
+        val id = engine.startSession(Vibe.PROJECT_DELIVERY, "", CaptureMode.CHUNK)
+        stateForDebug = { "${listener.state.value} requests=${transcriber.requests.size}" }
+        listener.start(id, CaptureMode.CHUNK)
+        waitUntil("three pieces waiting") { listener.state.value.backlog == 3 && transcriber.requests.size == 1 }
+        return id
+    }
+
+    @Test
+    fun whenTranscriptionFallsBehindWaitingPiecesGoOutTogether() = runBlocking {
+        val transcriber = FakeTranscriber()
+        val engine = MeetingEngine(dao, noAi, { "m" }, scope)
+        val listener = Listener(context, dao, engine, transcriber, chunkSeconds = { 25 }, scope = scope)
+        slowMeeting(transcriber, listener, engine)
+
+        transcriber.gate!!.complete(Unit)
+        waitUntil("caught up") { listener.state.value.backlog == 0 }
+        listener.stop()
+
+        // Two requests, not three: pieces 2 and 3 were sent as one 60 s stretch.
+        assertEquals(2, transcriber.requests.size)
+        assertEquals(Wav.HEADER_BYTES + 292 * Pcm.FRAME_BYTES, transcriber.requests[0].newAudioWav.size)
+        assertEquals(Wav.HEADER_BYTES + 600 * Pcm.FRAME_BYTES, transcriber.requests[1].newAudioWav.size)
+        assertEquals(Wav.HEADER_BYTES + 292 * Pcm.FRAME_BYTES, transcriber.requests[1].contextAudioWav!!.size)
+        assertEquals(listOf("Dana: piece 1", "Me: piece 2"), dao.segments.map { it.text })
+    }
+
+    @Test
+    fun finishWaitsForTheLastAudioToBeTranscribed() = runBlocking {
+        val transcriber = FakeTranscriber()
+        val engine = MeetingEngine(dao, noAi, { "m" }, scope)
+        val listener = Listener(context, dao, engine, transcriber, chunkSeconds = { 25 }, scope = scope)
+        slowMeeting(transcriber, listener, engine)
+
+        val stopping = scope.launch { listener.stop() }
+        waitUntil("draining") { listener.state.value.draining }
+        assertFalse(listener.state.value.active)
+        assertEquals(3, listener.state.value.backlog)          // still shown while it catches up
+        assertTrue(stopping.isActive)
+
+        transcriber.gate!!.complete(Unit)
+        waitUntil("stop returned") { stopping.isCompleted }
+        assertEquals(listOf("Dana: piece 1", "Me: piece 2"), dao.segments.map { it.text })
+        val end = listener.state.value
+        assertFalse(end.draining); assertEquals(0, end.backlog); assertNull(end.problem)
+    }
+
+    @Test
+    fun finishNowStopsWaitingButKeepsTheRecording() = runBlocking {
+        val transcriber = FakeTranscriber()
+        val engine = MeetingEngine(dao, noAi, { "m" }, scope)
+        val listener = Listener(context, dao, engine, transcriber, chunkSeconds = { 25 }, scope = scope)
+        val id = slowMeeting(transcriber, listener, engine)
+
+        val stopping = scope.launch { listener.stop() }
+        waitUntil("draining") { listener.state.value.draining }
+        listener.finishNow()
+        waitUntil("stop returned") { stopping.isCompleted }
+
+        assertTrue(dao.segments.isEmpty())
+        assertFalse(listener.state.value.draining)
+        val seconds = (listener.recordingFile(id).length() - Wav.HEADER_BYTES) / Pcm.BYTES_PER_SECOND
+        assertTrue("recorded $seconds s", seconds >= 90)
+        // A later tap with nothing to skip is harmless.
+        listener.finishNow()
+    }
+
+    @Test
+    fun aMeetingLeftRunningStopsItselfAfterLongSilenceAndNotBefore() = runBlocking {
+        shadowOf(context).grantPermissions(Manifest.permission.RECORD_AUDIO)
+        simulateMic(listOf(22 to true))
+        var limits = AutoStop(silenceMs = 3_600_000, maxMs = 3_600_000)
+        val engine = MeetingEngine(dao, noAi, { "m" }, scope)
+        val listener = Listener(
+            context, dao, engine, FakeTranscriber(), chunkSeconds = { 25 }, scope = scope,
+            autoStop = { limits }, clock = System::currentTimeMillis, watchdogMs = 40,
+        )
+        val stopped = CompletableDeferred<Pair<Long, String>>()
+        listener.onAutoStop = { session, reason ->
+            listener.stop()                                    // what the app does: finish the meeting
+            stopped.complete(session to reason)
+        }
+        val id = engine.startSession(Vibe.PROJECT_DELIVERY, "", CaptureMode.CHUNK)
+        listener.start(id, CaptureMode.CHUNK)
+
+        // Well inside the limits: several checks pass and nothing happens.
+        delay(400)
+        assertFalse(stopped.isCompleted)
+        assertTrue(listener.state.value.active)
+
+        // The limit is read fresh on every check, so a change in Settings applies to a running meeting.
+        limits = AutoStop(silenceMs = 200)
+        val (session, reason) = withTimeout(15_000) { stopped.await() }
+        assertEquals(id, session)
+        assertTrue(reason, reason.contains("with no speech"))
+        assertFalse(listener.state.value.active)
+    }
+
+    @Test
+    fun autoStopCanBeTurnedOffAndTheTimeLimitWorksAlone() = runBlocking {
+        shadowOf(context).grantPermissions(Manifest.permission.RECORD_AUDIO)
+        simulateMic(listOf(5 to true))
+        var limits = AutoStop()                                // both limits off
+        val engine = MeetingEngine(dao, noAi, { "m" }, scope)
+        val listener = Listener(
+            context, dao, engine, FakeTranscriber(), chunkSeconds = { 25 }, scope = scope,
+            autoStop = { limits }, clock = System::currentTimeMillis, watchdogMs = 40,
+        )
+        val stopped = CompletableDeferred<String>()
+        listener.onAutoStop = { _, reason -> stopped.complete(reason) }
+        val id = engine.startSession(Vibe.PROJECT_DELIVERY, "", CaptureMode.CHUNK)
+        listener.start(id, CaptureMode.CHUNK)
+        delay(400)
+        assertFalse(stopped.isCompleted)
+
+        limits = AutoStop(maxMs = 7_200_000)
+        delay(200)
+        assertFalse(stopped.isCompleted)
+        limits = AutoStop(maxMs = 300)
+        assertTrue(withTimeout(15_000) { stopped.await() }.contains("limit"))
+        listener.stop(drainMs = 0)
     }
 
     @Test

@@ -24,6 +24,15 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.Dialog
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.pager.HorizontalPager
 import app.quickcue.MeetingEngine
 import app.quickcue.ai.Unclear
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -126,6 +135,10 @@ private fun cueText(xl: Boolean) = CueText(
     small = TextStyle(fontFamily = Body, fontSize = if (xl) 17.sp else 14.sp, lineHeight = if (xl) 23.sp else 19.sp),
 )
 
+private const val PAGE_CUES = 0
+private const val PAGE_TRANSCRIPT = 1
+private const val PAGE_CHAT = 2
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun LiveScreen(
@@ -140,6 +153,7 @@ fun LiveScreen(
     val engine = app.engine
     val context = LocalContext.current
     val view = LocalView.current
+    val ui = rememberCoroutineScope()
 
     // "loading" marker so a missing session can be told apart from one that hasn't loaded yet.
     val sessionState by remember(sessionId) { dao.session(sessionId) }
@@ -153,12 +167,14 @@ fun LiveScreen(
     // The listener is shared by the whole app; only trust its state when it is about this meeting.
     val listen = if (listenAll.sessionId == sessionId) listenAll else ListenState()
 
-    var showTranscript by rememberSaveable { mutableStateOf(false) }
-    var showQa by rememberSaveable { mutableStateOf(false) }
+    // Cues, Transcript and Chat sit side by side; swipe left or right, or tap a tab.
+    val pager = rememberPagerState(pageCount = { 3 })
     var showFinish by rememberSaveable { mutableStateOf(false) }
     var finishing by rememberSaveable { mutableStateOf(false) }
     var pendingQuestion by rememberSaveable { mutableStateOf<String?>(null) }
     var qaError by rememberSaveable { mutableStateOf<String?>(null) }
+    // The agent's latest reply, shown under the cues until dismissed, so a note never pulls you off them.
+    var replyStrip by rememberSaveable { mutableStateOf<String?>(null) }
     var editing by remember { mutableStateOf<LiveTruthItem?>(null) }
 
     val session = sessionState
@@ -185,7 +201,10 @@ fun LiveScreen(
         onDispose { cm.unregisterNetworkCallback(callback) }
     }
 
-    BackHandler { showFinish = true }
+    // Back returns to the cues first; from the cues it offers to finish.
+    BackHandler {
+        if (pager.currentPage != PAGE_CUES) ui.launch { pager.animateScrollToPage(PAGE_CUES) } else showFinish = true
+    }
 
     val askMic = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         val mode = session?.captureMode
@@ -200,6 +219,20 @@ fun LiveScreen(
         }
     }
     val text = remember(settings.xlText) { cueText(settings.xlText) }
+    val review = remember(transcript) { reviewItems(transcript) }
+    val attendees = remember(session?.briefMarkdown) { MeetingEngine.attendeeNames(session?.briefMarkdown.orEmpty()) }
+
+    fun send(message: String) {
+        pendingQuestion = message
+        qaError = null
+        replyStrip = null
+        app.scope.launch {
+            engine.askPrivately(sessionId, message)
+                .onSuccess { replyStrip = it }
+                .onFailure { qaError = it.message ?: "Something went wrong."; replyStrip = qaError }
+            pendingQuestion = null
+        }
+    }
 
     Scaffold(
         modifier = Modifier.imePadding(),
@@ -211,7 +244,7 @@ fun LiveScreen(
                 onMic = {
                     val mode = session?.captureMode ?: CaptureMode.NOTES
                     when {
-                        mode == CaptureMode.NOTES -> {}
+                        mode == CaptureMode.NOTES || listen.draining -> {}
                         listen.active -> app.scope.launch { app.listener.stop() }
                         app.listener.hasMicPermission() -> app.scope.launch { app.listener.start(sessionId, mode) }
                         else -> askMic.launch(Manifest.permission.RECORD_AUDIO)
@@ -220,25 +253,20 @@ fun LiveScreen(
                 level = if (listen.active) listen.level else 0f,
                 xl = settings.xlText,
                 onToggleXl = { app.scope.launch { app.prefs.setXlText(!settings.xlText) } },
-                onTranscript = { showTranscript = true },
                 onFinish = { showFinish = true },
+                page = pager.currentPage,
+                reviewCount = review.total,
+                onPage = { ui.launch { pager.animateScrollToPage(it) } },
             )
         },
         bottomBar = {
-            AskBar(
-                busy = state.asking,
-                hasHistory = qa.isNotEmpty(),
-                onOpenHistory = { showQa = true },
-                onAsk = { q ->
-                    pendingQuestion = q
-                    qaError = null
-                    showQa = true
-                    app.scope.launch {
-                        engine.askPrivately(sessionId, q).onFailure { qaError = it.message ?: "Something went wrong." }
-                        pendingQuestion = null
-                    }
-                },
-            )
+            if (pager.currentPage == PAGE_TRANSCRIPT) {
+                InputBar(placeholder = "Type or paste a note", sendLabel = "Add note", busy = false, singleLine = false) {
+                    app.scope.launch { engine.addNote(sessionId, it) }
+                }
+            } else {
+                InputBar(placeholder = "Note, question or correction\u2026", sendLabel = "Send", busy = state.asking, singleLine = true, onSend = ::send)
+            }
         },
     ) { pad ->
         Column(Modifier.padding(pad).fillMaxSize()) {
@@ -246,67 +274,78 @@ fun LiveScreen(
             state.banner?.let {
                 BannerRow(it, onSettings = onSettings, onRetry = { engine.refresh(sessionId) }, onDismiss = engine::clearBanner)
             }
-            if (listen.caption.isNotBlank()) {
-                Text(
-                    listen.caption,
-                    style = text.small,
-                    color = LocalSignals.current.muted,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp),
-                )
-            }
-            val asks = signals.filter { it.type == SignalType.ASK_NEXT && !it.isDismissed }
-            val alerts = signals.filter { it.type == SignalType.WATCH_OUT && !it.isDismissed }
-            val askCard: @Composable () -> Unit = {
-                AskCard(
-                    asks = asks, text = text, syncing = state.syncing, hasTranscript = transcript.isNotEmpty(), listening = listen.active,
-                    onAsked = { app.scope.launch { dao.dismissSignal(it.id) } },
-                    onRefresh = { engine.refresh(sessionId) },
-                )
-            }
-            val watchCard: @Composable () -> Unit = {
-                WatchCard(alerts, text) { app.scope.launch { dao.dismissSignal(it.id) } }
-            }
-            val truthCard: @Composable () -> Unit = { TruthCard(ledger, text) { editing = it } }
-
-            BoxWithConstraints(Modifier.fillMaxSize()) {
-                if (maxWidth >= 600.dp) {
-                    // Landscape or tablet on a desk stand: cues on the left, ledger on the right.
-                    Row(Modifier.fillMaxSize().padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-                        Column(
-                            Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(vertical = 8.dp),
-                            verticalArrangement = Arrangement.spacedBy(16.dp),
-                        ) {
-                            // An active alert goes first so it is never below the fold on a short screen.
-                            if (alerts.isNotEmpty()) { watchCard(); askCard() } else { askCard(); watchCard() }
+            HorizontalPager(state = pager, modifier = Modifier.fillMaxSize(), beyondViewportPageCount = 1) { page ->
+                when (page) {
+                    PAGE_CUES -> Column(Modifier.fillMaxSize()) {
+                        if (listen.caption.isNotBlank()) {
+                            Text(
+                                listen.caption,
+                                style = text.small,
+                                color = LocalSignals.current.muted,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp),
+                            )
                         }
-                        Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(vertical = 8.dp)) { truthCard() }
+                        val asks = signals.filter { it.type == SignalType.ASK_NEXT && !it.isDismissed }
+                        val alerts = signals.filter { it.type == SignalType.WATCH_OUT && !it.isDismissed }
+                        val askCard: @Composable () -> Unit = {
+                            AskCard(
+                                asks = asks, text = text, syncing = state.syncing, hasTranscript = transcript.isNotEmpty(), listening = listen.active,
+                                onAsked = { app.scope.launch { dao.dismissSignal(it.id) } },
+                                onRefresh = { engine.refresh(sessionId) },
+                            )
+                        }
+                        val watchCard: @Composable () -> Unit = {
+                            WatchCard(alerts, text) { app.scope.launch { dao.dismissSignal(it.id) } }
+                        }
+                        val truthCard: @Composable () -> Unit = { TruthCard(ledger, text) { editing = it } }
+
+                        BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
+                            if (maxWidth >= 600.dp) {
+                                // Landscape or tablet on a desk stand: cues on the left, ledger on the right.
+                                Row(Modifier.fillMaxSize().padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                                    Column(
+                                        Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(vertical = 8.dp),
+                                        verticalArrangement = Arrangement.spacedBy(16.dp),
+                                    ) {
+                                        // An active alert goes first so it is never below the fold on a short screen.
+                                        if (alerts.isNotEmpty()) { watchCard(); askCard() } else { askCard(); watchCard() }
+                                    }
+                                    Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(vertical = 8.dp)) { truthCard() }
+                                }
+                            } else {
+                                Column(
+                                    Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(16.dp),
+                                ) { askCard(); watchCard(); truthCard() }
+                            }
+                        }
+                        val strip = if (pendingQuestion != null) "Thinking\u2026" else replyStrip
+                        if (strip != null) {
+                            ReplyStrip(
+                                text = strip,
+                                isError = pendingQuestion == null && qaError != null,
+                                onOpen = { ui.launch { pager.animateScrollToPage(PAGE_CHAT) } },
+                                onDismiss = { replyStrip = null },
+                            )
+                        }
                     }
-                } else {
-                    Column(
-                        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 8.dp),
-                        verticalArrangement = Arrangement.spacedBy(16.dp),
-                    ) { askCard(); watchCard(); truthCard() }
+                    PAGE_TRANSCRIPT -> TranscriptPage(
+                        transcript = transcript,
+                        review = review,
+                        listening = listen.active,
+                        attendees = attendees,
+                        onRename = { from, to -> app.scope.launch { engine.renameSpeaker(sessionId, from, to) } },
+                        onRelabel = { id, to -> app.scope.launch { engine.relabelLine(id, sessionId, to) } },
+                        onEditWords = { id, words -> app.scope.launch { engine.editLine(id, sessionId, words) } },
+                    )
+                    else -> ChatPage(qa = qa, pending = pendingQuestion, error = qaError)
                 }
             }
         }
     }
 
-    if (showTranscript) {
-        TranscriptSheet(
-            transcript = transcript,
-            onAdd = { app.scope.launch { engine.addNote(sessionId, it) } },
-            onRename = { from, to -> app.scope.launch { engine.renameSpeaker(sessionId, from, to) } },
-            onRelabel = { id, to -> app.scope.launch { engine.relabelLine(id, sessionId, to) } },
-            onEditWords = { id, words -> app.scope.launch { engine.editLine(id, sessionId, words) } },
-            attendees = remember(session?.briefMarkdown) { MeetingEngine.attendeeNames(session?.briefMarkdown.orEmpty()) },
-            onDismiss = { showTranscript = false },
-        )
-    }
-    if (showQa) {
-        QaSheet(qa = qa, pending = pendingQuestion, error = qaError, onDismiss = { showQa = false })
-    }
     editing?.let { item ->
         EditLedgerDialog(
             item = item,
@@ -318,31 +357,34 @@ fun LiveScreen(
     if (finishing) {
         AlertDialog(
             onDismissRequest = {},
-            confirmButton = {},
-            title = { Text("Wrapping up…") },
+            title = { Text("Wrapping up\u2026") },
             text = {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.dp)
                     Spacer(Modifier.width(16.dp))
-                    Text("Transcribing the last words and checking your ledger. This can take up to a minute.")
+                    Text(
+                        if (listen.draining && listen.backlog > 0) {
+                            "Transcribing the last of the audio (${listen.backlog} ${if (listen.backlog == 1) "piece" else "pieces"} to go). Nothing is lost: the full recording is already saved."
+                        } else "Doing a last check of your ledger. This can take up to a minute."
+                    )
                 }
+            },
+            confirmButton = {
+                // Only while audio is still being transcribed; the ledger check has its own short time limit.
+                if (listen.draining) TextButton(onClick = { app.listener.finishNow() }) { Text("Finish now") }
             },
         )
     } else if (showFinish) {
         AlertDialog(
             onDismissRequest = { showFinish = false },
             title = { Text("Finish this meeting?") },
-            text = { Text("QuickCue does one last check of your ledger, then saves the meeting.") },
+            text = { Text("QuickCue transcribes the last of the audio, does one last check of your ledger, then saves the meeting.") },
             confirmButton = {
                 Button(onClick = {
                     showFinish = false
                     finishing = true
                     // Runs on the app's scope; the screen moves on when the meeting is marked done.
-                    app.scope.launch {
-                        // Close the mic first so the last words are transcribed before the final check.
-                        if (listenAll.sessionId == sessionId) app.listener.stop()
-                        engine.finish(sessionId)
-                    }
+                    app.scope.launch { app.finishMeeting(sessionId) }
                 }) { Text("Finish") }
             },
             dismissButton = {
@@ -355,6 +397,19 @@ fun LiveScreen(
     }
 }
 
+/** What in the transcript is waiting on the user: voices without a name, and lines with words the transcriber doubted. */
+private class ReviewItems(val unnamed: List<Pair<String, List<TranscriptSegment>>>, val unclear: List<TranscriptSegment>) {
+    val total get() = unnamed.size + unclear.size
+}
+
+private fun reviewItems(transcript: List<TranscriptSegment>): ReviewItems {
+    val spoken = transcript.mapNotNull { seg -> MeetingEngine.splitSpeaker(seg)?.let { it.first to seg } }
+    return ReviewItems(
+        unnamed = spoken.filter { MeetingEngine.isUnnamed(it.first) }.groupBy({ it.first }, { it.second }).toList(),
+        unclear = transcript.filter { it.source != MeetingEngine.SOURCE_CORRECTION && Unclear.has(it.text) },
+    )
+}
+
 /** Stand-in for "not loaded yet"; compared by identity only. */
 private val LOADING = app.quickcue.data.MeetingSession(
     id = -1, title = "", vibe = "", briefMarkdown = "", providerUsed = "", captureMode = "", startedAt = 0,
@@ -364,6 +419,7 @@ private data class MicPill(val label: String, val color: @Composable () -> Color
 
 private fun micPill(mode: String, listen: ListenState): MicPill = when {
     mode == CaptureMode.NOTES || mode.isEmpty() -> MicPill("NOTES", { LocalSignals.current.muted }, false)
+    listen.draining -> MicPill(if (listen.backlog > 0) "SAVING +${listen.backlog}" else "SAVING", { LocalSignals.current.ask }, false)
     !listen.active -> MicPill("MIC OFF", { LocalSignals.current.muted }, true)
     mode == CaptureMode.CHUNK ->
         MicPill(if (listen.backlog > 1) "REC +${listen.backlog}" else "REC", { LocalSignals.current.watch }, true)
@@ -379,45 +435,81 @@ private fun LiveTopBar(
     level: Float,
     xl: Boolean,
     onToggleXl: () -> Unit,
-    onTranscript: () -> Unit,
     onFinish: () -> Unit,
+    page: Int,
+    reviewCount: Int,
+    onPage: (Int) -> Unit,
 ) {
-    Column(Modifier.fillMaxWidth().statusBarsPadding()) {
-        Row(
-            Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp, top = 4.dp, bottom = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(elapsed, style = MonoLabel.copy(fontSize = 16.sp), color = MaterialTheme.colorScheme.onBackground)
-            Spacer(Modifier.width(8.dp))
-            Box(Modifier.size(18.dp), contentAlignment = Alignment.Center) {
-                if (syncing) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = LocalSignals.current.ask)
-                else Box(Modifier.size(8.dp).background(LocalSignals.current.truth, CircleShape))
+    BoxWithConstraints(Modifier.fillMaxWidth().statusBarsPadding()) {
+        // On a wide screen the tabs share the top row, which leaves more height for the cards.
+        val wide = maxWidth >= 600.dp
+        Column {
+            Row(
+                Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp, top = 4.dp, bottom = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(elapsed, style = MonoLabel.copy(fontSize = 16.sp), color = MaterialTheme.colorScheme.onBackground)
+                Spacer(Modifier.width(8.dp))
+                Box(Modifier.size(18.dp), contentAlignment = Alignment.Center) {
+                    if (syncing) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = LocalSignals.current.ask)
+                    else Box(Modifier.size(8.dp).background(LocalSignals.current.truth, CircleShape))
+                }
+                // The pill doubles as the mic switch: tap to pause listening, tap again to resume.
+                Box(
+                    Modifier
+                        .heightIn(min = 48.dp)
+                        .then(if (pill.tappable) Modifier.clickable(onClickLabel = "Pause or resume listening", onClick = onMic) else Modifier)
+                        .padding(horizontal = 6.dp),
+                    contentAlignment = Alignment.Center,
+                ) { Pill(pill.label, pill.color()) }
+                if (wide) LiveTabs(page, reviewCount, onPage, Modifier.weight(1f).padding(horizontal = 8.dp)) else Spacer(Modifier.weight(1f))
+                TextButton(onClick = onToggleXl, contentPadding = PaddingValues(horizontal = 8.dp)) {
+                    Text("XL", style = MonoLabel.copy(fontSize = 14.sp), color = if (xl) LocalSignals.current.ask else MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                FilledTonalButton(onClick = onFinish, contentPadding = PaddingValues(horizontal = 16.dp)) { Text("Finish") }
             }
-            // The pill doubles as the mic switch: tap to pause listening, tap again to resume.
-            Box(
-                Modifier
-                    .heightIn(min = 48.dp)
-                    .then(if (pill.tappable) Modifier.clickable(onClickLabel = "Pause or resume listening", onClick = onMic) else Modifier)
-                    .padding(horizontal = 6.dp),
-                contentAlignment = Alignment.Center,
-            ) { Pill(pill.label, pill.color()) }
-            Spacer(Modifier.weight(1f))
-            TextButton(onClick = onToggleXl, contentPadding = PaddingValues(horizontal = 8.dp)) {
-                Text("XL", style = MonoLabel.copy(fontSize = 14.sp), color = if (xl) LocalSignals.current.ask else MaterialTheme.colorScheme.onSurfaceVariant)
+            if (!wide) LiveTabs(page, reviewCount, onPage, Modifier.fillMaxWidth().padding(horizontal = 8.dp))
+            // Audio level: a thin bar that breathes with the room, so a glance confirms the mic is hearing.
+            val shown by animateFloatAsState(level, spring(stiffness = Spring.StiffnessLow), label = "level")
+            Box(Modifier.fillMaxWidth().height(3.dp)) {
+                Box(
+                    Modifier
+                        .fillMaxWidth(shown.coerceIn(0f, 1f))
+                        .height(3.dp)
+                        .align(Alignment.Center)
+                        .background(pill.color().copy(alpha = 0.7f), CircleShape)
+                )
             }
-            TextButton(onClick = onTranscript, contentPadding = PaddingValues(horizontal = 8.dp)) { Text("Transcript") }
-            FilledTonalButton(onClick = onFinish, contentPadding = PaddingValues(horizontal = 16.dp)) { Text("Finish") }
         }
-        // Audio level: a thin bar that breathes with the room, so a glance confirms the mic is hearing.
-        val shown by animateFloatAsState(level, spring(stiffness = Spring.StiffnessLow), label = "level")
-        Box(Modifier.fillMaxWidth().height(3.dp)) {
-            Box(
+    }
+}
+
+/** The three live pages. The Transcript tab carries the count of things waiting for review. */
+@Composable
+private fun LiveTabs(page: Int, reviewCount: Int, onPage: (Int) -> Unit, modifier: Modifier = Modifier) {
+    Row(modifier, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+        listOf("Cues", "Transcript", "Chat").forEachIndexed { index, label ->
+            val selected = page == index
+            val color = if (selected) LocalSignals.current.ask else MaterialTheme.colorScheme.onSurfaceVariant
+            Column(
                 Modifier
-                    .fillMaxWidth(shown.coerceIn(0f, 1f))
-                    .height(3.dp)
-                    .align(Alignment.Center)
-                    .background(pill.color().copy(alpha = 0.7f), CircleShape)
-            )
+                    .weight(1f)
+                    .clip(RoundedCornerShape(12.dp))
+                    .clickable(onClickLabel = "Show $label") { onPage(index) }
+                    .heightIn(min = 48.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center,
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(label, style = MaterialTheme.typography.labelLarge, color = color)
+                    if (index == PAGE_TRANSCRIPT && reviewCount > 0) {
+                        Spacer(Modifier.width(6.dp))
+                        Pill(reviewCount.toString(), LocalSignals.current.watch)
+                    }
+                }
+                Spacer(Modifier.height(4.dp))
+                Box(Modifier.width(32.dp).height(3.dp).background(if (selected) color else Color.Transparent, CircleShape))
+            }
         }
     }
 }
@@ -549,15 +641,36 @@ private fun WatchCard(alerts: List<SignalItem>, text: CueText, onDismiss: (Signa
     CueCard(border = accent.copy(alpha = pulse)) {
         CardLabel("WATCH OUT", accent)
         // Newest first, so the alert that just fired is the one at eye level.
+        // The newest alert starts open; older ones fold down to their title. Tap a title to open or fold it.
+        val newest = alerts.last().id
+        var toggled by remember { mutableStateOf(setOf<Long>()) }
         alerts.asReversed().forEach { alert ->
-            Spacer(Modifier.height(10.dp))
-            Text(alert.title, style = text.question, color = accent)
-            if (alert.detail.isNotBlank()) Text(alert.detail, style = text.body, color = MaterialTheme.colorScheme.onSurface)
-            if (alert.suggestedCounter.isNotBlank()) {
-                Spacer(Modifier.height(6.dp))
-                Text("Ask: ${alert.suggestedCounter}", style = text.body.copy(fontWeight = FontWeight.SemiBold), color = MaterialTheme.colorScheme.onSurface)
+            val open = (alert.id == newest) != (alert.id in toggled)
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .clickable(onClickLabel = if (open) "Hide details" else "Show details") {
+                        toggled = if (alert.id in toggled) toggled - alert.id else toggled + alert.id
+                    }
+                    .heightIn(min = 48.dp)
+                    .padding(top = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(alert.title, style = text.question, color = accent, modifier = Modifier.weight(1f))
+                Icon(
+                    if (open) Icons.Filled.KeyboardArrowUp else Icons.Filled.KeyboardArrowDown,
+                    contentDescription = null,
+                    tint = LocalSignals.current.muted,
+                )
             }
-            TextButton(onClick = { onDismiss(alert) }, modifier = Modifier.align(Alignment.End)) { Text("Got it") }
+            if (open) {
+                if (alert.detail.isNotBlank()) Text(alert.detail, style = text.small, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                if (alert.suggestedCounter.isNotBlank()) {
+                    Spacer(Modifier.height(4.dp))
+                    Text("Ask: ${alert.suggestedCounter}", style = text.small.copy(fontWeight = FontWeight.SemiBold), color = MaterialTheme.colorScheme.onSurface)
+                }
+                TextButton(onClick = { onDismiss(alert) }, modifier = Modifier.align(Alignment.End)) { Text("Got it") }
+            }
         }
     }
 }
@@ -625,14 +738,15 @@ private fun LedgerRow(item: LiveTruthItem, text: CueText, onEdit: (LiveTruthItem
     }
 }
 
+/** The text box at the bottom: a message to the agent on Cues and Chat, a typed note on Transcript. */
 @Composable
-private fun AskBar(busy: Boolean, hasHistory: Boolean, onOpenHistory: () -> Unit, onAsk: (String) -> Unit) {
-    var q by rememberSaveable { mutableStateOf("") }
+private fun InputBar(placeholder: String, sendLabel: String, busy: Boolean, singleLine: Boolean, onSend: (String) -> Unit) {
+    var q by rememberSaveable(placeholder) { mutableStateOf("") }
     fun submit() {
         val clean = q.trim()
         if (clean.isNotEmpty() && !busy) {
             q = ""
-            onAsk(clean)
+            onSend(clean)
         }
     }
     Surface(color = MaterialTheme.colorScheme.background) {
@@ -643,143 +757,301 @@ private fun AskBar(busy: Boolean, hasHistory: Boolean, onOpenHistory: () -> Unit
             OutlinedTextField(
                 value = q,
                 onValueChange = { q = it },
-                placeholder = { Text("Ask privately…") },
-                singleLine = true,
-                shape = CircleShape,
-                keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences, imeAction = ImeAction.Send),
+                placeholder = { Text(placeholder, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                singleLine = singleLine,
+                maxLines = if (singleLine) 1 else 4,
+                shape = RoundedCornerShape(28.dp),
+                keyboardOptions = KeyboardOptions(
+                    capitalization = KeyboardCapitalization.Sentences,
+                    imeAction = if (singleLine) ImeAction.Send else ImeAction.Default,
+                ),
                 keyboardActions = KeyboardActions(onSend = { submit() }),
                 modifier = Modifier.weight(1f),
             )
-            if (hasHistory && q.isBlank()) {
-                TextButton(onClick = onOpenHistory) { Text("Answers") }
-            } else {
-                IconButton(onClick = ::submit, enabled = q.isNotBlank() && !busy) {
-                    Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "Ask")
-                }
+            IconButton(onClick = ::submit, enabled = q.isNotBlank() && !busy) {
+                Icon(Icons.AutoMirrored.Filled.Send, contentDescription = sendLabel)
             }
         }
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+/** The agent's latest reply, under the cues. Tap to open the chat. */
 @Composable
-private fun TranscriptSheet(
+private fun ReplyStrip(text: String, isError: Boolean, onOpen: () -> Unit, onDismiss: () -> Unit) {
+    Surface(
+        shape = CardShape,
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(1.dp, if (isError) MaterialTheme.colorScheme.error else LocalSignals.current.ask.copy(alpha = 0.6f)),
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+    ) {
+        Row(
+            Modifier.clickable(onClickLabel = "Open chat", onClick = onOpen).padding(start = 16.dp, end = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text,
+                style = MaterialTheme.typography.bodyMedium,
+                color = if (isError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
+                maxLines = 4,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f).padding(vertical = 10.dp),
+            )
+            IconButton(onClick = onDismiss) { Icon(Icons.Filled.Close, contentDescription = "Dismiss reply") }
+        }
+    }
+}
+
+/**
+ * The full transcript as its own page. Tap a name to fix who spoke; tap the words to fix or confirm
+ * them. The review badge narrows the page to what is waiting on the user.
+ */
+@Composable
+private fun TranscriptPage(
     transcript: List<TranscriptSegment>,
-    onAdd: (String) -> Unit,
+    review: ReviewItems,
+    listening: Boolean,
+    attendees: List<String>,
     onRename: (from: String, to: String) -> Unit,
     onRelabel: (segmentId: Long, to: String) -> Unit,
     onEditWords: (segmentId: Long, words: String) -> Unit,
-    attendees: List<String>,
-    onDismiss: () -> Unit,
 ) {
-    var note by rememberSaveable { mutableStateOf("") }
     var editing by remember { mutableStateOf<TranscriptSegment?>(null) }
     var editingWords by remember { mutableStateOf<TranscriptSegment?>(null) }
-    val speakers = remember(transcript) { transcript.mapNotNull { MeetingEngine.splitSpeaker(it)?.first }.distinct() }
-    val toConfirm = remember(transcript) { transcript.count { it.source != MeetingEngine.SOURCE_CORRECTION && Unclear.has(it.text) } }
+    var reviewOnly by rememberSaveable { mutableStateOf(false) }
+    val speakers = remember(transcript) {
+        transcript.mapNotNull { MeetingEngine.splitSpeaker(it)?.first }.distinct().filterNot(MeetingEngine::isUnnamed)
+    }
     val unclearColor = LocalSignals.current.watch
     val listState = rememberLazyListState()
     val fmt = remember { SimpleDateFormat("h:mm:ss a", Locale.getDefault()) }
-    LaunchedEffect(transcript.size) {
-        if (transcript.isNotEmpty()) listState.animateScrollToItem(transcript.lastIndex)
+    // Follow new lines only while the user is already at the bottom, so reading or fixing an
+    // earlier line is never yanked away.
+    val atBottom by remember {
+        derivedStateOf {
+            val info = listState.layoutInfo
+            info.totalItemsCount == 0 || (info.visibleItemsInfo.lastOrNull()?.index ?: 0) >= info.totalItemsCount - 2
+        }
     }
-    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
-        val editingSeg = editing
-        val editingParts = editingSeg?.let { MeetingEngine.splitSpeaker(it) }
-        val wordsSeg = editingWords
-        if (wordsSeg != null) {
-            val parts = MeetingEngine.splitSpeaker(wordsSeg)
-            LineEditor(
-                speaker = parts?.first,
-                marked = parts?.second ?: wordsSeg.text,
-                onSave = { onEditWords(wordsSeg.id, it); editingWords = null },
-                onCancel = { editingWords = null },
+    LaunchedEffect(transcript.size) {
+        if (!reviewOnly && transcript.isNotEmpty() && atBottom) listState.scrollToItem(transcript.lastIndex)
+    }
+    // Nothing left to review: go back to the full transcript.
+    LaunchedEffect(review.total) { if (review.total == 0) reviewOnly = false }
+
+    Column(Modifier.fillMaxSize().padding(horizontal = 20.dp)) {
+        Row(Modifier.heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                when {
+                    reviewOnly -> "Showing only what needs your review."
+                    transcript.isEmpty() -> ""
+                    else -> "Tap a name to fix who spoke. Tap the words to fix them."
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.weight(1f),
             )
-        } else if (editingSeg != null && editingParts != null) {
-            // Shown in place of the list rather than as a dialog on top of the sheet.
-            SpeakerEditor(
-                current = editingParts.first,
-                words = editingParts.second,
-                speakers = speakers + attendees,
-                onRenameAll = { onRename(editingParts.first, it); editing = null },
-                onThisLine = { onRelabel(editingSeg.id, it); editing = null },
-                onCancel = { editing = null },
+            if (review.total > 0) {
+                Box(
+                    Modifier
+                        .clip(RoundedCornerShape(50))
+                        .clickable(onClickLabel = if (reviewOnly) "Show the full transcript" else "Show what needs review") { reviewOnly = !reviewOnly }
+                        .heightIn(min = 48.dp)
+                        .padding(start = 8.dp),
+                    contentAlignment = Alignment.Center,
+                ) { Pill(if (reviewOnly) "SHOW ALL" else "${review.total} TO REVIEW", unclearColor) }
+            }
+        }
+        if (transcript.isEmpty()) {
+            Text(
+                if (listening) "Listening. Lines appear here after the first stretch of conversation."
+                else "Nothing yet. Type or paste what's being said below. Each note updates your cards.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-        } else Column(Modifier.padding(horizontal = 20.dp).padding(bottom = 16.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("Transcript", style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f))
-                if (toConfirm > 0) Pill(if (toConfirm == 1) "1 LINE TO CONFIRM" else "$toConfirm LINES TO CONFIRM", unclearColor)
-            }
-            if (transcript.isNotEmpty()) {
-                Text(
-                    "Tap a name to fix who spoke. Tap the words to fix or confirm them.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-            Spacer(Modifier.height(8.dp))
-            if (transcript.isEmpty()) {
-                Text(
-                    "Nothing yet. Type or paste what's being said below. Each note updates your cards.",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            } else {
-                LazyColumn(state = listState, modifier = Modifier.fillMaxWidth().heightIn(max = 320.dp)) {
-                    items(transcript, key = { it.id }) { seg ->
-                        Column(Modifier.padding(vertical = 6.dp)) {
+        } else if (reviewOnly) {
+            LazyColumn(Modifier.fillMaxSize()) {
+                if (review.unnamed.isNotEmpty()) {
+                    item(key = "h-unnamed") { Text("SPEAKERS WITHOUT A NAME", style = MonoLabel, color = LocalSignals.current.muted, modifier = Modifier.padding(top = 8.dp)) }
+                    items(review.unnamed, key = { "u-${it.first}" }) { (label, lines) ->
+                        Column(
+                            Modifier
+                                .fillMaxWidth()
+                                .clickable(onClickLabel = "Name this speaker") { editing = lines.last() }
+                                .heightIn(min = 48.dp)
+                                .padding(vertical = 6.dp),
+                        ) {
                             Text(
-                                fmt.format(Date(seg.createdAt)) + if (seg.isSynced) "" else " · waiting",
-                                style = MonoLabel,
-                                color = LocalSignals.current.muted,
+                                "$label \u00B7 ${lines.size} ${if (lines.size == 1) "line" else "lines"}",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = LocalSignals.current.ask,
                             )
-                            val spoken = MeetingEngine.splitSpeaker(seg)
-                            when {
-                                spoken != null -> {
-                                    Text(
-                                        spoken.first,
-                                        style = MaterialTheme.typography.labelLarge,
-                                        color = LocalSignals.current.ask,
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(6.dp))
-                                            .clickable(onClickLabel = "Change speaker") { editing = seg }
-                                            .heightIn(min = 32.dp)
-                                            .padding(end = 12.dp)
-                                            .wrapContentHeight(),
-                                    )
-                                    Text(
-                                        unclearHighlighted(spoken.second, unclearColor),
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        modifier = Modifier.fillMaxWidth().clickable(onClickLabel = "Edit words") { editingWords = seg },
-                                    )
-                                }
-                                seg.source == MeetingEngine.SOURCE_CORRECTION ->
-                                    Text(seg.text.trim('[', ']'), style = MaterialTheme.typography.bodySmall, color = LocalSignals.current.muted)
-                                else -> Text(
-                                    unclearHighlighted(seg.text, unclearColor),
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    modifier = Modifier.fillMaxWidth().clickable(onClickLabel = "Edit words") { editingWords = seg },
-                                )
-                            }
+                            Text(
+                                "\u201C${Unclear.strip(MeetingEngine.splitSpeaker(lines.last())?.second.orEmpty())}\u201D",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
                         }
                     }
                 }
+                if (review.unclear.isNotEmpty()) {
+                    item(key = "h-unclear") { Text("WORDS TO CONFIRM", style = MonoLabel, color = LocalSignals.current.muted, modifier = Modifier.padding(top = 12.dp)) }
+                    items(review.unclear, key = { "w-${it.id}" }) { seg ->
+                        TranscriptLine(seg, fmt, unclearColor, onSpeaker = { editing = seg }, onWords = { editingWords = seg })
+                    }
+                }
             }
-            Spacer(Modifier.height(12.dp))
-            OutlinedTextField(
-                value = note,
-                onValueChange = { note = it },
-                placeholder = { Text("Type or paste a note") },
-                keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
-                maxLines = 6,
-                modifier = Modifier.fillMaxWidth(),
+        } else {
+            LazyColumn(state = listState, modifier = Modifier.fillMaxSize()) {
+                items(transcript, key = { it.id }) { seg ->
+                    TranscriptLine(seg, fmt, unclearColor, onSpeaker = { editing = seg }, onWords = { editingWords = seg })
+                }
+            }
+        }
+    }
+
+    editingWords?.let { seg ->
+        val parts = MeetingEngine.splitSpeaker(seg)
+        EditorDialog {
+            LineEditor(
+                speaker = parts?.first,
+                marked = parts?.second ?: seg.text,
+                onSave = { onEditWords(seg.id, it); editingWords = null },
+                onCancel = { editingWords = null },
             )
+        }
+    }
+    editing?.let { seg ->
+        val parts = MeetingEngine.splitSpeaker(seg) ?: return@let
+        EditorDialog {
+            SpeakerEditor(
+                current = parts.first,
+                words = parts.second,
+                speakers = speakers,
+                attendees = attendees,
+                onRenameAll = { onRename(parts.first, it); editing = null },
+                onThisLine = { onRelabel(seg.id, it); editing = null },
+                onCancel = { editing = null },
+            )
+        }
+    }
+}
+
+@Composable
+private fun TranscriptLine(seg: TranscriptSegment, fmt: SimpleDateFormat, unclearColor: Color, onSpeaker: () -> Unit, onWords: () -> Unit) {
+    Column(Modifier.padding(vertical = 6.dp)) {
+        Text(
+            fmt.format(Date(seg.createdAt)) + if (seg.isSynced) "" else " \u00B7 waiting",
+            style = MonoLabel,
+            color = LocalSignals.current.muted,
+        )
+        val spoken = MeetingEngine.splitSpeaker(seg)
+        when {
+            spoken != null -> {
+                Text(
+                    spoken.first,
+                    style = MaterialTheme.typography.labelLarge,
+                    color = if (MeetingEngine.isUnnamed(spoken.first)) unclearColor else LocalSignals.current.ask,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .clickable(onClickLabel = "Change speaker", onClick = onSpeaker)
+                        .heightIn(min = 32.dp)
+                        .padding(end = 12.dp)
+                        .wrapContentHeight(),
+                )
+                Text(
+                    unclearHighlighted(spoken.second, unclearColor),
+                    style = MaterialTheme.typography.bodyMedium,
+                    modifier = Modifier.fillMaxWidth().clickable(onClickLabel = "Edit words", onClick = onWords),
+                )
+            }
+            seg.source == MeetingEngine.SOURCE_CORRECTION ->
+                Text(seg.text.trim('[', ']'), style = MaterialTheme.typography.bodySmall, color = LocalSignals.current.muted)
+            else -> Text(
+                unclearHighlighted(seg.text, unclearColor),
+                style = MaterialTheme.typography.bodyMedium,
+                modifier = Modifier.fillMaxWidth().clickable(onClickLabel = "Edit words", onClick = onWords),
+            )
+        }
+    }
+}
+
+/** A dialog that only closes through its own buttons, so a stray tap or swipe never loses an edit. */
+@Composable
+private fun EditorDialog(content: @Composable () -> Unit) {
+    Dialog(onDismissRequest = {}, properties = DialogProperties(dismissOnClickOutside = false, usePlatformDefaultWidth = false)) {
+        Surface(
+            shape = CardShape,
+            color = MaterialTheme.colorScheme.surface,
+            border = BorderStroke(1.dp, LocalSignals.current.hairline),
+            modifier = Modifier.padding(16.dp).widthIn(max = 560.dp).fillMaxWidth().imePadding(),
+        ) {
+            Column(Modifier.verticalScroll(rememberScrollState()).padding(top = 20.dp)) { content() }
+        }
+    }
+}
+
+/**
+ * The private feed between the user and the meeting agent: questions, notes to self, directions
+ * and corrections, each with what the agent did about it.
+ */
+@Composable
+private fun ChatPage(qa: List<PrivateQaEntry>, pending: String?, error: String?) {
+    val listState = rememberLazyListState()
+    LaunchedEffect(qa.size, pending) {
+        val count = listState.layoutInfo.totalItemsCount
+        if (count > 0) listState.scrollToItem(count - 1)
+    }
+    if (qa.isEmpty() && pending == null && error == null) {
+        Column(Modifier.fillMaxSize().padding(horizontal = 20.dp, vertical = 12.dp)) {
+            Text("Your private line to the meeting agent", style = MaterialTheme.typography.titleMedium)
             Spacer(Modifier.height(8.dp))
-            Button(
-                enabled = note.isNotBlank(),
-                onClick = { onAdd(note); note = "" },
-                modifier = Modifier.fillMaxWidth().height(52.dp),
-            ) { Text("Add note") }
+            listOf(
+                "Ask anything" to "What did Dana commit to?",
+                "Save a note to self" to "Note: send Dana the revised deck.",
+                "Correct the transcript" to "Speaker 2 is Dana. It's Kestrel, not Castro.",
+                "Steer the cues" to "Skip these questions. Focus on the timeline.",
+            ).forEach { (what, example) ->
+                Spacer(Modifier.height(10.dp))
+                Text(what, style = MaterialTheme.typography.labelLarge, color = LocalSignals.current.ask)
+                Text("\u201C$example\u201D", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+        return
+    }
+    LazyColumn(state = listState, modifier = Modifier.fillMaxSize().padding(horizontal = 20.dp)) {
+        items(qa, key = { it.id }) { entry ->
+            Column(Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
+                Text(entry.question, style = MaterialTheme.typography.titleSmall, color = LocalSignals.current.ask)
+                if (entry.savedNote.isNotBlank()) {
+                    Spacer(Modifier.height(6.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Pill("NOTE SAVED", LocalSignals.current.truth)
+                        Spacer(Modifier.width(8.dp))
+                        Text(entry.savedNote, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
+                    }
+                }
+                Spacer(Modifier.height(4.dp))
+                Text(entry.answer, style = MaterialTheme.typography.bodyLarge)
+            }
+        }
+        if (pending != null) {
+            item(key = "pending") {
+                Column(Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
+                    Text(pending, style = MaterialTheme.typography.titleSmall, color = LocalSignals.current.ask)
+                    Spacer(Modifier.height(8.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                        Spacer(Modifier.width(12.dp))
+                        Text("Thinking\u2026", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+            }
+        } else if (error != null) {
+            item(key = "error") {
+                Text(error, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(vertical = 8.dp))
+            }
         }
     }
 }
@@ -833,19 +1105,24 @@ private fun SpeakerEditor(
     current: String,
     words: String,
     speakers: List<String>,
+    attendees: List<String>,
     onRenameAll: (String) -> Unit,
     onThisLine: (String) -> Unit,
     onCancel: () -> Unit,
 ) {
-    var name by rememberSaveable(current) { mutableStateOf(current) }
+    // A placeholder label such as "Speaker 2" starts blank, so typing a few letters narrows the invite list straight away.
+    var name by rememberSaveable(current) { mutableStateOf(if (MeetingEngine.isUnnamed(current)) "" else current) }
     val clean = MeetingEngine.cleanSpeaker(name)
     val changed = clean.isNotEmpty() && clean != current
-    val choices = (speakers + "Me").distinct().filter { it != current }
+    // People already named in this meeting first, then the invite list. Typing narrows the list.
+    val everyone = (listOf("Me") + speakers + attendees).distinct().filter { it != current }
+    val typed = clean.takeIf { it != current && it.isNotEmpty() && it !in everyone }
+    val choices = (if (typed == null) everyone else everyone.filter { it.contains(typed, ignoreCase = true) }).take(8)
     Column(Modifier.padding(horizontal = 20.dp).padding(bottom = 16.dp)) {
         Text("Who said this?", style = MaterialTheme.typography.titleLarge)
         Spacer(Modifier.height(8.dp))
         Text(
-            "\u201C$words\u201D",
+            "\u201C${Unclear.strip(words)}\u201D",
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             maxLines = 3,
@@ -875,46 +1152,6 @@ private fun SpeakerEditor(
             Text("Just this line")
         }
         TextButton(onClick = onCancel, modifier = Modifier.fillMaxWidth()) { Text("Cancel") }
-    }
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-private fun QaSheet(qa: List<PrivateQaEntry>, pending: String?, error: String?, onDismiss: () -> Unit) {
-    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
-        Column(
-            Modifier
-                .padding(horizontal = 20.dp)
-                .padding(bottom = 24.dp)
-                .heightIn(max = 520.dp)
-                .verticalScroll(rememberScrollState()),
-        ) {
-            Text("Private answers", style = MaterialTheme.typography.titleLarge)
-            if (pending != null) {
-                Spacer(Modifier.height(12.dp))
-                Text(pending, style = MaterialTheme.typography.titleSmall, color = LocalSignals.current.ask)
-                Spacer(Modifier.height(8.dp))
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
-                    Spacer(Modifier.width(12.dp))
-                    Text("Thinking…", style = MaterialTheme.typography.bodyMedium)
-                }
-            }
-            if (error != null) {
-                Spacer(Modifier.height(12.dp))
-                Text(error, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.error)
-            }
-            if (qa.isEmpty() && pending == null && error == null) {
-                Spacer(Modifier.height(8.dp))
-                Text("Nothing asked yet.", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
-            qa.asReversed().forEach {
-                Spacer(Modifier.height(16.dp))
-                Text(it.question, style = MaterialTheme.typography.titleSmall, color = LocalSignals.current.ask)
-                Spacer(Modifier.height(4.dp))
-                Text(it.answer, style = MaterialTheme.typography.bodyLarge)
-            }
-        }
     }
 }
 

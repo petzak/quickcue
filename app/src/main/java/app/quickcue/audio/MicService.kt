@@ -76,6 +76,8 @@ class MicService : Service() {
     companion object {
         private const val CHANNEL = "listening"
         private const val NOTIFICATION_ID = 1
+        private const val CHANNEL_STOPPED = "stopped"
+        private const val STOPPED_ID = 2
 
         fun start(context: Context) {
             runCatching { ContextCompat.startForegroundService(context, Intent(context, MicService::class.java)) }
@@ -83,6 +85,27 @@ class MicService : Service() {
 
         fun stop(context: Context) {
             context.stopService(Intent(context, MicService::class.java))
+        }
+
+        /** Tells the user QuickCue ended a meeting on its own. Silently does nothing if notifications are off. */
+        fun notifyStopped(context: Context, text: String) {
+            val manager = context.getSystemService(NotificationManager::class.java)
+            manager.createNotificationChannel(
+                NotificationChannel(CHANNEL_STOPPED, "Meeting ended automatically", NotificationManager.IMPORTANCE_DEFAULT)
+            )
+            val open = PendingIntent.getActivity(
+                context, 1, Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+            )
+            val notification = NotificationCompat.Builder(context, CHANNEL_STOPPED)
+                .setSmallIcon(R.drawable.ic_stat_listening)
+                .setContentTitle("Meeting saved")
+                .setContentText(text)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+                .setAutoCancel(true)
+                .setContentIntent(open)
+                .build()
+            runCatching { manager.notify(STOPPED_ID, notification) }
         }
     }
 }

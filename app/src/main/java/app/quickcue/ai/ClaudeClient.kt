@@ -30,14 +30,17 @@ class ClaudeClient(
         .callTimeout(90, TimeUnit.SECONDS)
         .build()
 
-    override suspend fun sync(model: String, system: String, user: String): StrategyUpdate {
-        val body = messageBody(model, system, user, maxTokens = 8000) {
+    override suspend fun sync(model: String, system: String, user: String): StrategyUpdate =
+        Strategist.parseUpdate(structured(model, system, user, Strategist.updateSchema, maxTokens = 8000))
+
+    override suspend fun structured(model: String, system: String, user: String, schema: JsonObject, maxTokens: Int): String {
+        val body = messageBody(model, system, user, maxTokens) {
             putJsonObject("format") {
                 put("type", "json_schema")
-                put("schema", Strategist.updateSchema)
+                put("schema", schema)
             }
         }
-        return Strategist.parseUpdate(send(model, body))
+        return send(model, body)
     }
 
     override suspend fun ask(model: String, system: String, user: String): String =

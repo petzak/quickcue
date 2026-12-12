@@ -14,6 +14,12 @@ Plan: `docs/quickcue_implementation_plan.md`.
   captions with Android's speech recognizer; the meeting saved as a WAV on the phone; speaker names
   and words correctable from the transcript during the meeting, with words the transcriber was
   unsure of highlighted for confirmation and attendee names from the brief as one-tap labels.
+- **0.3.0 (fixes from the first phone test):** Cues, Transcript and Chat are full pages you swipe
+  between; a "to review" list of unnamed speakers and doubted words; Claude re-reads speaker labels
+  from the flow of the conversation after each correction and about once a minute; the chat saves
+  notes to self, applies corrections and skips questions; Finish waits for the last audio to be
+  transcribed and catches up faster when behind; smart stop after long silence or a time limit;
+  email and share from the summary. Database schema 2 (migration from 1 is tested).
 - **Milestone 3:** vault with playback, search and file export; whole-recording re-transcription
   after the meeting; more transcription and AI providers.
 

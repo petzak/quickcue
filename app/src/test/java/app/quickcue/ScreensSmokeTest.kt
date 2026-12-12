@@ -13,6 +13,7 @@ import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.hasSetTextAction
 import app.quickcue.data.AboutMeProfile
 import app.quickcue.data.LiveTruthItem
+import app.quickcue.data.PrivateQaEntry
 import app.quickcue.data.SignalItem
 import app.quickcue.data.Vibe
 import app.quickcue.data.TranscriptSegment
@@ -52,10 +53,13 @@ class ScreensSmokeTest {
         val id = app.engine.startSession(Vibe.PROJECT_DELIVERY, "Q1 launch readiness review")
         dao.insertSignal(SignalItem(sessionId = id, type = "ASK_NEXT", title = "Who owns the final go/no-go call on March 17?", detail = "No owner was named", createdAt = 1))
         dao.insertSignal(SignalItem(sessionId = id, type = "ASK_NEXT", title = "What has to be true for legal to sign off this week?", detail = "Sign-off is the critical path", createdAt = 1))
+        dao.insertSignal(SignalItem(sessionId = id, type = "WATCH_OUT", title = "Legal sign-off has no date", detail = "Sam said legal is reviewing but gave no day.", suggestedCounter = "Which day this week will legal confirm?", createdAt = 1))
         dao.insertSignal(SignalItem(sessionId = id, type = "WATCH_OUT", title = "Scope creeping onto you", detail = "Dana suggested your team also takes the refunds flow before launch.", suggestedCounter = "What would we drop to fit refunds in before March 17?", createdAt = 1))
         dao.insertLedger(LiveTruthItem(sessionId = id, stableKey = "launch-date", category = "DECISION", text = "Launch moves to March 17", previousText = "Launch is March 3", updatedAt = 1))
         dao.insertLedger(LiveTruthItem(sessionId = id, stableKey = "deck", category = "MY_PROMISE", text = "Send the revised rollout deck", owner = "Me", dueDate = "Friday", updatedAt = 1))
         dao.insertLedger(LiveTruthItem(sessionId = id, stableKey = "legal", category = "OTHERS_PROMISE", text = "Sam gets legal sign-off on the new terms", owner = "Sam", dueDate = "Wednesday", isCompleted = true, updatedAt = 1))
+        dao.insertQa(PrivateQaEntry(sessionId = id, question = "note: check the rollout deck numbers after this", answer = "Saved.", createdAt = 1, savedNote = "Check the rollout deck numbers after this call."))
+        dao.insertQa(PrivateQaEntry(sessionId = id, question = "What did Sam commit to?", answer = "Sam committed to getting legal sign-off on the new terms by Wednesday. Say: \"Sam, is Wednesday still solid?\"", createdAt = 2))
         id
     }
 
@@ -72,6 +76,10 @@ class ScreensSmokeTest {
         rule.onNodeWithText("Test Gemini").performScrollTo().assertExists()
         rule.onNodeWithText("High").assertExists()
         shot("02b-settings-gemini")
+        rule.onNodeWithText("Smart speaker names").performScrollTo().assertExists()
+        rule.onNodeWithText("Longest meeting").performScrollTo().assertExists()
+        rule.onNodeWithText("Smart stop").assertExists()
+        shot("02d-settings-smart-stop")
         rule.activityRule.scenario.onActivity { it.onBackPressedDispatcher.onBackPressed() }
 
         // Desk audio is the default and needs a Gemini key, so the button says what is missing.
@@ -87,12 +95,15 @@ class ScreensSmokeTest {
         rule.onNodeWithText("All clear").assertExists()
         shot("03-live-empty")
 
-        // Add a note with no API key: the note must be kept and a clear banner shown.
+        // Transcript is a full page now, reached by its tab or a swipe.
         rule.onNodeWithText("Transcript").performClick()
         waitFor("Type or paste a note")
+        waitFor("Nothing yet. Type or paste")
+        // Add a note with no API key: the note must be kept and a clear banner shown.
         rule.onNode(hasSetTextAction() and androidx.compose.ui.test.hasText("Type or paste a note")).performTextInput("Dana says launch moves to March 17")
-        shot("04-transcript-sheet")
-        rule.onNodeWithText("Add note").performClick()
+        rule.onNodeWithContentDescription("Add note").performClick()
+        waitFor("Dana says launch moves to March 17")
+        shot("04-transcript-page")
         // Let the engine's 1.5s batching timer run (Robolectric's clock only moves when told to).
         // Repeated because the work hops between the main thread and database/disk threads.
         repeat(20) {
@@ -101,6 +112,16 @@ class ScreensSmokeTest {
         }
         waitFor("Add your Claude API key in Settings")
         shot("05-live-missing-key-banner")
+
+        // The chat page explains itself when empty, and a message with no key fails without losing anything.
+        rule.onNodeWithText("Chat").performClick()
+        waitFor("Your private line to the meeting agent")
+        shot("05b-chat-empty")
+        rule.onNode(hasSetTextAction() and androidx.compose.ui.test.hasText("Note, question or correction", substring = true)).performTextInput("note: ask Dana for the deck")
+        rule.onNodeWithContentDescription("Send").performClick()
+        rule.waitUntil(5000) { rule.onAllNodesWithText("Add your Claude API key in Settings.").fetchSemanticsNodes().isNotEmpty() }
+        rule.onNodeWithText("Cues").performClick()
+        waitFor("ASK THIS NEXT")
         runBlocking { app.prefs.setCaptureMode(CaptureMode.CHUNK) }
     }
 
@@ -123,17 +144,29 @@ class ScreensSmokeTest {
         rule.onNodeWithText("MEETING IN PROGRESS").performScrollTo().performClick()
         waitFor("MIC OFF")
         rule.onNodeWithText("Transcript").performClick()
-        waitFor("1 LINE TO CONFIRM")
+        // Two voices without a name plus one line with a doubted word.
+        waitFor("3 TO REVIEW")
         shot("11-transcript-speakers")
 
-        rule.onAllNodesWithText("Speaker 1")[0].performClick()
+        // The badge brings forward only what needs the user.
+        rule.onNodeWithText("3 TO REVIEW").performClick()
+        waitFor("SPEAKERS WITHOUT A NAME")
+        rule.onNodeWithText("WORDS TO CONFIRM").assertExists()
+        rule.onNodeWithText("Speaker 1 \u00B7 2 lines").assertExists()
+        rule.onAllNodesWithText("Me: What has to be true", substring = true).assertCountEquals(0)
+        shot("11b-review-list")
+
+        rule.onNodeWithText("Speaker 1 \u00B7 2 lines").performClick()
         waitFor("Who said this?")
         rule.onNodeWithText("Sam").assertExists()                      // attendee from the brief
         rule.onNodeWithText("Dana").performClick()                     // one tap instead of typing
         shot("12-speaker-dialog")
         rule.onNodeWithText("Rename \"Speaker 1\" everywhere").performClick()
+        rule.waitUntil(5000) { rule.onAllNodesWithText("Speaker 1", substring = true).fetchSemanticsNodes().isEmpty() }
+        rule.onNodeWithText("Speaker 2 \u00B7 1 line").assertExists()
+        rule.onNodeWithText("SHOW ALL").performClick()
         rule.waitUntil(5000) { rule.onAllNodesWithText("Dana").fetchSemanticsNodes().size == 2 }
-        rule.onAllNodesWithText("Speaker 1").assertCountEquals(0)
+        waitFor("2 TO REVIEW")
 
         // One line only: Speaker 2's line was really the user.
         rule.onNodeWithText("Speaker 2").performClick()
@@ -151,7 +184,7 @@ class ScreensSmokeTest {
         rule.onNode(hasSetTextAction() and androidx.compose.ui.test.hasText("Then March 17 holds.")).performTextReplacement("Then March 27 holds.")
         rule.onNodeWithText("Save").performClick()
         waitFor("Then March 27 holds.")
-        rule.onAllNodesWithText("LINE TO CONFIRM", substring = true).assertCountEquals(0)
+        rule.onAllNodesWithText("TO REVIEW", substring = true).assertCountEquals(0)
 
         val lines = runBlocking { app.db.dao().transcriptOnce(id) }.map { it.text }
         assert(lines.take(4) == listOf(
@@ -161,6 +194,9 @@ class ScreensSmokeTest {
             "Dana: Then March 27 holds.",
         )) { lines }
         assert(lines[4].contains("\"Speaker 1\" is Dana")) { lines }
+        // Setting one line by hand locks it against automatic changes; a rename does not.
+        val locked = runBlocking { app.db.dao().transcriptOnce(id) }.take(4).map { it.speakerLocked }
+        assert(locked == listOf(false, false, true, false)) { locked }
     }
 
     @Test
@@ -172,8 +208,23 @@ class ScreensSmokeTest {
         rule.onNodeWithText("MEETING IN PROGRESS").performScrollTo().performClick()
         waitFor("Who owns the final go/no-go")
         rule.onNodeWithText("UPDATED").assertExists()
+        // Watch outs: the newest is open, the older one is folded to its title until tapped.
         rule.onNodeWithText("Scope creeping onto you").assertExists()
+        rule.onNodeWithText("Ask: What would we drop to fit refunds in before March 17?").assertExists()
+        rule.onAllNodesWithText("Sam said legal is reviewing", substring = true).assertCountEquals(0)
         shot("07-live-cards-dark")
+        rule.onNodeWithText("Legal sign-off has no date").performScrollTo().performClick()
+        waitFor("Sam said legal is reviewing")
+        rule.onNodeWithText("Legal sign-off has no date").performClick()
+        rule.waitUntil(5000) { rule.onAllNodesWithText("Sam said legal is reviewing", substring = true).fetchSemanticsNodes().isEmpty() }
+
+        // The chat keeps notes to self apart from answers.
+        rule.onNodeWithText("Chat").performClick()
+        waitFor("NOTE SAVED")
+        rule.onNodeWithText("Check the rollout deck numbers after this call.").assertExists()
+        shot("07b-chat")
+        rule.onNodeWithText("Cues").performClick()
+        waitFor("ASK THIS NEXT")
 
         // Marking a question as asked removes it.
         rule.onNodeWithText("Who owns the final go/no-go call on March 17?").performClick()
@@ -186,6 +237,27 @@ class ScreensSmokeTest {
         waitFor("Meeting saved")
         waitFor("Launch moves to March 17")
         shot("08-summary")
+
+        // Email: private notes stay out unless ticked, and the meeting goes to an email app.
+        rule.onNodeWithText("Email").performClick()
+        waitFor("Email this meeting")
+        shot("08b-email-dialog")
+        rule.onNodeWithText("Open email").performClick()
+        val sent = org.robolectric.Shadows.shadowOf(app).nextStartedActivity
+        assert(sent.action == android.content.Intent.ACTION_SENDTO && sent.data.toString() == "mailto:") { sent }
+        val body = sent.getStringExtra(android.content.Intent.EXTRA_TEXT).orEmpty()
+        assert(body.contains("Launch moves to March 17")) { body }
+        assert(!body.contains("rollout deck numbers") && !body.contains("What did Sam commit to?")) { body }
+        assert(!sent.getStringExtra(android.content.Intent.EXTRA_SUBJECT).isNullOrBlank())
+
+        rule.onNodeWithText("Share").performClick()
+        waitFor("Share this meeting")
+        rule.onNodeWithText("My notes and private chat").performClick()
+        rule.onAllNodesWithText("Share").onLast().performClick()
+        val chooser = org.robolectric.Shadows.shadowOf(app).nextStartedActivity
+        @Suppress("DEPRECATION")
+        val shared = chooser.getParcelableExtra<android.content.Intent>(android.content.Intent.EXTRA_INTENT)!!
+        assert(shared.getStringExtra(android.content.Intent.EXTRA_TEXT).orEmpty().contains("Check the rollout deck numbers after this call.")) { shared }
     }
 
     @Test
@@ -206,8 +278,8 @@ class ScreensSmokeTest {
         seedLiveMeeting()
         waitFor("MEETING IN PROGRESS")
         rule.onNodeWithText("MEETING IN PROGRESS").performScrollTo().performClick()
-        rule.waitForIdle()
-        shot("10-live-cards-landscape")
         waitFor("Who owns the final go/no-go")
+        rule.onNodeWithText("Chat").assertExists()                     // tabs share the top row when wide
+        shot("10-live-cards-landscape")
     }
 }

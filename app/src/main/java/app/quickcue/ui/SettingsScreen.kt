@@ -135,6 +135,52 @@ fun SettingsScreen(app: QuickCueApp, settings: Settings, onBack: () -> Unit) {
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
+                    Spacer(Modifier.height(16.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text("Smart speaker names", style = MaterialTheme.typography.titleSmall)
+                            Text(
+                                "Claude re-reads who said what about once a minute and after each of your corrections, using the flow of the conversation. Uses extra Claude requests.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Switch(
+                            checked = settings.smartSpeakers,
+                            onCheckedChange = { app.scope.launch { app.prefs.setSmartSpeakers(it) } },
+                        )
+                    }
+                }
+
+                SectionCard(Modifier.fillMaxWidth()) {
+                    Text("Smart stop", style = MaterialTheme.typography.titleMedium)
+                    Text(
+                        "Ends and saves a meeting you forgot to finish. Set to be slow to act, so a quiet stretch never cuts a meeting short.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Spacer(Modifier.height(12.dp))
+                    Text("After no speech for", style = MaterialTheme.typography.titleSmall)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf(0 to "Off", 10 to "10 min", 20 to "20 min", 30 to "30 min").forEach { (minutes, label) ->
+                            FilterChip(
+                                selected = settings.autoStopSilenceMin == minutes,
+                                onClick = { app.scope.launch { app.prefs.setAutoStopSilence(minutes) } },
+                                label = { Text(label) },
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    Text("Longest meeting", style = MaterialTheme.typography.titleSmall)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf(120 to "2 h", 180 to "3 h", 240 to "4 h").forEach { (minutes, label) ->
+                            FilterChip(
+                                selected = settings.autoStopMaxMin == minutes,
+                                onClick = { app.scope.launch { app.prefs.setAutoStopMax(minutes) } },
+                                label = { Text(label) },
+                            )
+                        }
+                    }
                 }
 
                 SectionCard(Modifier.fillMaxWidth()) {

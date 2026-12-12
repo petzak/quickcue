@@ -13,6 +13,7 @@ import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -72,6 +73,8 @@ class GeminiClientTest {
         assertTrue(parts.last().containsKey("inlineData"))
         val text = parts.mapNotNull { it["text"]?.jsonPrimitive?.content }.joinToString("\n")
         assertTrue(text.contains("Dana: earlier words"))
+        assertTrue(text.contains("EARLIER AUDIO"))
+        assertTrue(text.indexOf("<conversation_so_far>") < text.indexOf("NEW AUDIO"))
         assertTrue(text.contains("Dana, Me"))
         assertTrue(text.contains("Attendees: Dana, Sam"))
     }
@@ -101,6 +104,9 @@ class GeminiClientTest {
         assertTrue(client.transcribe(request(context = false)).isEmpty())
         val body = server.takeRequest().body.readUtf8()
         assertEquals(1, Regex("inlineData").findAll(body).count())
+        // After a pause and resume there is no earlier audio, but the names so far still go along.
+        assertTrue(body.contains("Dana: earlier words"))
+        assertFalse(body.contains("EARLIER AUDIO"))
     }
 
     private fun failure(response: MockResponse): AiError {

@@ -7,9 +7,10 @@ data class SpokenSegment(val speaker: String, val text: String) {
 
 /**
  * @param newAudioWav the piece to transcribe, as a complete WAV file.
- * @param contextAudioWav the piece just before it, already transcribed. Hearing the same voices
- *   again is what lets speaker labels stay the same from one piece to the next.
- * @param contextTranscript the labeled transcript of [contextAudioWav].
+ * @param contextAudioWav the last stretch of audio before it, already transcribed. Hearing the
+ *   same voices again is what lets speaker labels stay the same from one piece to the next.
+ * @param contextTranscript the labeled conversation so far, ending where [contextAudioWav] ends.
+ *   It carries the user's speaker corrections forward.
  * @param knownSpeakers every label used so far in this meeting.
  * @param hints the meeting brief and the user's background, for names and jargon.
  */

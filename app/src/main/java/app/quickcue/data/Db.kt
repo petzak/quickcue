@@ -1,5 +1,6 @@
 package app.quickcue.data
 
+import androidx.room.ColumnInfo
 import androidx.room.Dao
 import androidx.room.Database
 import androidx.room.Entity
@@ -10,6 +11,8 @@ import androidx.room.PrimaryKey
 import androidx.room.Query
 import androidx.room.RoomDatabase
 import androidx.room.Update
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import kotlinx.coroutines.flow.Flow
 
 // Enum-like values are stored as plain strings so a later app version can add values
@@ -114,6 +117,8 @@ data class TranscriptSegment(
     val createdAt: Long,
     /** False until an AI sync that included this segment has succeeded. */
     val isSynced: Boolean = false,
+    /** True once the user has set this line's speaker by hand; automatic fixes then leave it alone. */
+    @ColumnInfo(defaultValue = "0") val speakerLocked: Boolean = false,
 )
 
 @Entity(indices = [Index("sessionId")])
@@ -123,6 +128,8 @@ data class PrivateQaEntry(
     val question: String,
     val answer: String,
     val createdAt: Long,
+    /** A note to self the user asked to keep, in their words. Empty for ordinary questions. */
+    @ColumnInfo(defaultValue = "") val savedNote: String = "",
 )
 
 @Dao
@@ -201,12 +208,18 @@ interface QuickCueDao {
     @Query("UPDATE TranscriptSegment SET text = :text WHERE id = :id")
     suspend fun updateSegmentText(id: Long, text: String)
 
+    @Query("UPDATE TranscriptSegment SET text = :text, speakerLocked = :locked WHERE id = :id")
+    suspend fun updateSegmentSpeaker(id: Long, text: String, locked: Boolean)
+
     @Query("UPDATE TranscriptSegment SET isSynced = 1 WHERE id IN (:ids)")
     suspend fun markSynced(ids: List<Long>)
 
     // Private Q&A
     @Query("SELECT * FROM PrivateQaEntry WHERE sessionId = :sessionId ORDER BY id")
     fun qa(sessionId: Long): Flow<List<PrivateQaEntry>>
+
+    @Query("SELECT * FROM PrivateQaEntry WHERE sessionId = :sessionId ORDER BY id")
+    suspend fun qaOnce(sessionId: Long): List<PrivateQaEntry>
 
     @Insert
     suspend fun insertQa(entry: PrivateQaEntry): Long
@@ -217,9 +230,19 @@ interface QuickCueDao {
         AboutMeProfile::class, MeetingSession::class, LiveTruthItem::class,
         SignalItem::class, TranscriptSegment::class, PrivateQaEntry::class,
     ],
-    version = 1,
+    version = 2,
     exportSchema = true,
 )
 abstract class QuickCueDb : RoomDatabase() {
     abstract fun dao(): QuickCueDao
+
+    companion object {
+        /** Adds the speaker lock and saved notes without touching existing meetings. */
+        val MIGRATION_1_2 = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE TranscriptSegment ADD COLUMN speakerLocked INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE PrivateQaEntry ADD COLUMN savedNote TEXT NOT NULL DEFAULT ''")
+            }
+        }
+    }
 }

@@ -62,11 +62,15 @@ class FakeDao : QuickCueDao {
     override suspend fun updateSegmentText(id: Long, text: String) {
         segments.replaceAll { if (it.id == id) it.copy(text = text) else it }
     }
+    override suspend fun updateSegmentSpeaker(id: Long, text: String, locked: Boolean) {
+        segments.replaceAll { if (it.id == id) it.copy(text = text, speakerLocked = locked) else it }
+    }
     override suspend fun markSynced(ids: List<Long>) {
         segments.replaceAll { if (it.id in ids) it.copy(isSynced = true) else it }
     }
 
     override fun qa(sessionId: Long): Flow<List<PrivateQaEntry>> = emptyFlow()
+    override suspend fun qaOnce(sessionId: Long) = qa.filter { it.sessionId == sessionId }
     override suspend fun insertQa(entry: PrivateQaEntry): Long {
         val id = nextId++; qa += entry.copy(id = id); return id
     }

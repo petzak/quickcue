@@ -16,6 +16,7 @@ import app.quickcue.ai.Unclear
 import app.quickcue.ai.Transcriber
 import app.quickcue.data.CaptureMode
 import app.quickcue.data.QuickCueDao
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -27,6 +28,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
@@ -46,7 +48,12 @@ data class ListenState(
     val caption: String = "",
     /** Why listening or transcription is not working. Null when all is well. */
     val problem: ListenProblem? = null,
+    /** True after the microphone has closed while the last captured audio is still being transcribed. */
+    val draining: Boolean = false,
 )
+
+/** When to end a forgotten meeting on its own. Zero turns a limit off. */
+data class AutoStop(val silenceMs: Long = 0, val maxMs: Long = 0)
 
 /** @param fixInSettings true when the fix is in the app's Settings screen (a missing or bad key). */
 data class ListenProblem(val message: String, val fixInSettings: Boolean = false)
@@ -69,7 +76,13 @@ class Listener(
     private val chunkSeconds: suspend () -> Int,
     private val scope: CoroutineScope,
     private val io: CoroutineDispatcher = Dispatchers.IO,
+    private val autoStop: suspend () -> AutoStop = { AutoStop() },
+    private val clock: () -> Long = { android.os.SystemClock.elapsedRealtime() },
+    private val watchdogMs: Long = 15_000,
 ) {
+    /** Called when a meeting hits an [AutoStop] limit, with a few words saying which. The app finishes the meeting. */
+    var onAutoStop: (suspend (sessionId: Long, reason: String) -> Unit)? = null
+
     private val _state = MutableStateFlow(ListenState())
     val state: StateFlow<ListenState> = _state
 
@@ -78,6 +91,10 @@ class Listener(
     private var pieces: Channel<Piece>? = null
     private var speech: SpeechCapture? = null
     @Volatile private var stopRequested = false
+    private var watchdog: Job? = null
+    private var skipDrain: CompletableDeferred<Unit>? = null
+    /** When speech was last heard, on [clock]. */
+    @Volatile private var lastSoundAt = 0L
 
     fun hasMicPermission() =
         ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
@@ -98,25 +115,75 @@ class Listener(
         }
         _state.value = ListenState(sessionId, mode, active = true, recording = mode == CaptureMode.CHUNK)
         MicService.start(context)
+        lastSoundAt = clock()
         if (mode == CaptureMode.CHUNK) startChunking(sessionId) else startSpeech(sessionId)
+        if (_state.value.active) startWatchdog(sessionId)
     }
 
     /**
-     * Closes the microphone. In desk-audio mode, waits up to [drainMs] for audio that was already
-     * captured to be transcribed, so the end of the meeting is not lost.
+     * Ends a meeting nobody is in any more: after a long stretch with no speech, or at a total
+     * time limit. Deliberately slow to act, because recording too long costs little and stopping
+     * early loses the meeting.
      */
-    suspend fun stop(drainMs: Long = 20_000) {
+    private fun startWatchdog(sessionId: Long) {
+        watchdog?.cancel()
+        val startedAt = clock()
+        watchdog = scope.launch {
+            while (isActive) {
+                delay(watchdogMs)
+                val limits = autoStop()
+                val now = clock()
+                val reason = when {
+                    limits.silenceMs > 0 && now - lastSoundAt >= limits.silenceMs -> "after ${span(limits.silenceMs)} with no speech"
+                    limits.maxMs > 0 && now - startedAt >= limits.maxMs -> "at the ${span(limits.maxMs)} limit"
+                    else -> null
+                } ?: continue
+                // Its own job: finishing the meeting stops the listener, which cancels this watchdog.
+                scope.launch { onAutoStop?.invoke(sessionId, reason) }
+                break
+            }
+        }
+    }
+
+    private fun span(ms: Long): String {
+        val minutes = ms / 60_000
+        return when {
+            minutes < 1 -> "${ms / 1000} seconds"
+            minutes % 60 == 0L -> if (minutes == 60L) "1 hour" else "${minutes / 60} hours"
+            else -> "$minutes minutes"
+        }
+    }
+
+    /**
+     * Closes the microphone. In desk-audio mode, then waits for audio that was already captured to
+     * be transcribed, so the end of the meeting is not lost: up to [drainMs], or until [finishNow].
+     */
+    suspend fun stop(drainMs: Long = DRAIN_MS) {
+        watchdog?.cancel(); watchdog = null
         speech?.stop(); speech = null
         stopRequested = true
         captureJob?.join(); captureJob = null
         worker?.let { job ->
-            if (drainMs > 0) withTimeoutOrNull(drainMs) { job.join() }
+            if (drainMs > 0 && job.isActive) {
+                val skip = CompletableDeferred<Unit>().also { skipDrain = it }
+                _state.update { it.copy(draining = true) }
+                withTimeoutOrNull(drainMs) {
+                    select<Unit> {
+                        job.onJoin {}
+                        skip.onAwait {}
+                    }
+                }
+                skipDrain = null
+            }
             job.cancel()
         }
         worker = null; pieces = null
         MicService.stop(context)
         _state.update { ListenState(it.sessionId, it.mode) }
     }
+
+    /** Gives up waiting for the last audio to be transcribed. The recording itself is already saved. */
+    fun finishNow() { skipDrain?.complete(Unit) }
 
     // ---- Desk audio: record, cut into pieces, transcribe in order ----
 
@@ -186,6 +253,7 @@ class Listener(
                     val rms = Pcm.rms(buffer, n)
                     _state.update { it.copy(level = levelOf(rms, cutter.noiseFloor)) }
                     val decision = cutter.onFrame(rms)
+                    if (cutter.isSpeech(rms)) lastSoundAt = clock()
                     if (decision != ChunkCutter.Decision.CONTINUE) cut(decision)
                 }
             } catch (e: Exception) {
@@ -205,34 +273,51 @@ class Listener(
 
     private suspend fun transcribeLoop(sessionId: Long, recording: WavRecording, queue: Channel<Piece>) {
         var previous: Piece? = null
-        var previousIds = emptyList<Long>()
+        val waiting = ArrayDeque<Piece>()
         try {
-            for (piece in queue) {
+            while (true) {
+                var piece = waiting.removeFirstOrNull() ?: queue.receiveCatching().getOrNull() ?: break
+                // Catching up: when pieces have piled up, neighbours go out together in one request,
+                // which is much faster than one request each.
+                var count = 1
+                while (true) {
+                    val next = waiting.firstOrNull() ?: queue.tryReceive().getOrNull()?.also(waiting::addLast) ?: break
+                    if (next.from - piece.to > MAX_GAP_BYTES || next.to - piece.from > MAX_BATCH_BYTES) break
+                    waiting.removeFirst()
+                    piece = Piece(piece.from, next.to)
+                    count++
+                }
                 val session = dao.sessionOnce(sessionId)
-                val hints = listOf(Strategist.aboutText(dao.aboutMeOnce()), session?.briefMarkdown.orEmpty())
-                    .filter { it.isNotBlank() }.joinToString("\n\n")
                 // Retry the same piece until it goes through: pieces must stay in order.
                 while (true) {
                     try {
+                        val before = dao.transcriptOnce(sessionId)
+                        val corrections = before.filter { it.source == MeetingEngine.SOURCE_CORRECTION }
+                            .takeLast(MAX_CORRECTIONS).joinToString("\n") { it.text.trim('[', ']') }
+                        val hints = listOf(
+                            Strategist.aboutText(dao.aboutMeOnce()),
+                            session?.briefMarkdown.orEmpty(),
+                            if (corrections.isBlank()) "" else "Corrections from the user so far:\n$corrections",
+                        ).filter { it.isNotBlank() }.joinToString("\n\n")
+                        val voices = previous?.let { Piece(maxOf(it.from, it.to - CONTEXT_BYTES), it.to) }
                         val (newAudio, contextAudio) = withContext(io) {
-                            Wav.wrap(recording.read(piece.from, piece.to)) to
-                                previous?.let { Wav.wrap(recording.read(it.from, it.to)) }
+                            Wav.wrap(recording.read(piece.from, piece.to)) to voices?.let { Wav.wrap(recording.read(it.from, it.to)) }
                         }
+                        val spoken = before.filter { it.source == MeetingEngine.SOURCE_AUDIO }
                         val segments = transcriber.transcribe(
                             TranscribeRequest(
                                 newAudioWav = newAudio,
                                 contextAudioWav = contextAudio,
                                 // Read back from the database so speaker names you corrected are the ones sent.
-                                contextTranscript = dao.transcriptOnce(sessionId)
-                                    .filter { it.id in previousIds }.joinToString("\n") { Unclear.strip(it.text) },
-                                knownSpeakers = knownSpeakers(sessionId),
+                                contextTranscript = spoken.takeLast(CONTEXT_LINES).joinToString("\n") { Unclear.strip(it.text) },
+                                knownSpeakers = spoken.mapNotNull { MeetingEngine.splitSpeaker(it)?.first }.distinct(),
                                 hints = hints,
                             )
                         )
                         val ids = engine.addTranscript(sessionId, segments.map { it.asLine() })
                         // Keep the last piece that had speech as the voice reference for the next one.
-                        if (ids.isNotEmpty()) { previous = piece; previousIds = ids }
-                        _state.update { it.copy(backlog = (it.backlog - 1).coerceAtLeast(0), problem = null) }
+                        if (ids.isNotEmpty()) previous = piece
+                        _state.update { it.copy(backlog = (it.backlog - count).coerceAtLeast(0), problem = null) }
                         break
                     } catch (e: AiError) {
                         val (message, waitSeconds, skip) = when (e) {
@@ -241,12 +326,12 @@ class Listener(
                             is AiError.RateLimited -> Triple("Gemini rate limit reached. Transcription resumes in ${e.retryAfterSeconds}s.", e.retryAfterSeconds, false)
                             is AiError.Offline -> Triple("You're offline. Audio is still being recorded and will be transcribed when you reconnect.", 5, false)
                             is AiError.Timeout, is AiError.Overloaded -> Triple("Gemini is slow right now. Retrying.", 5, false)
-                            // A piece Gemini refuses or garbles twice would block everything behind it, so move on.
+                            // A piece Gemini refuses or garbles would block everything behind it, so move on.
                             is AiError.Refused, is AiError.BadResponse -> Triple(null, 0, true)
                             is AiError.Api -> Triple(e.message ?: "Gemini returned an error.", 20, false)
                         }
                         if (skip) {
-                            _state.update { it.copy(backlog = (it.backlog - 1).coerceAtLeast(0)) }
+                            _state.update { it.copy(backlog = (it.backlog - count).coerceAtLeast(0)) }
                             break
                         }
                         val inSettings = e is AiError.MissingKey || e is AiError.Auth || (e is AiError.Api && e.code == 404)
@@ -260,16 +345,14 @@ class Listener(
         }
     }
 
-    private suspend fun knownSpeakers(sessionId: Long): List<String> =
-        dao.transcriptOnce(sessionId).mapNotNull { MeetingEngine.splitSpeaker(it)?.first }.distinct()
-
     // ---- Live captions: Android's speech recognizer ----
 
     private fun startSpeech(sessionId: Long) {
         speech = SpeechCapture(
             context = context,
-            onPartial = { text -> _state.update { it.copy(caption = text) } },
+            onPartial = { text -> lastSoundAt = clock(); _state.update { it.copy(caption = text) } },
             onFinal = { text ->
+                lastSoundAt = clock()
                 _state.update { it.copy(caption = "", problem = null) }
                 scope.launch { engine.addSpeech(sessionId, text) }
             },
@@ -281,7 +364,21 @@ class Listener(
         ).also { it.start() }
     }
 
+    companion object {
+        /** How long Finish waits for the last audio to be transcribed before giving up. */
+        const val DRAIN_MS = 180_000L
+        /** Earlier audio replayed with each request so voices can be matched: at most 30 seconds. */
+        const val CONTEXT_BYTES = 30L * Pcm.BYTES_PER_SECOND
+        /** Pieces closer together than this are sent as one when catching up. */
+        const val MAX_GAP_BYTES = 5L * Pcm.BYTES_PER_SECOND
+        /** The most audio sent in one catch-up request: 100 seconds. */
+        const val MAX_BATCH_BYTES = 100L * Pcm.BYTES_PER_SECOND
+        const val CONTEXT_LINES = 14
+        const val MAX_CORRECTIONS = 12
+    }
+
     private fun fail(message: String) {
+        watchdog?.cancel(); watchdog = null
         _state.update { it.copy(active = false, recording = false, level = 0f, problem = ListenProblem(message)) }
         MicService.stop(context)
     }

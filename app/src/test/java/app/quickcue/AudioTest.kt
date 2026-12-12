@@ -26,12 +26,21 @@ class AudioTest {
         frames.mapIndexedNotNull { i, rms -> cutter.onFrame(rms).takeIf { it != Decision.CONTINUE }?.let { (i + 1) to it } }
 
     @Test
-    fun cutsAtTheFirstPauseAfterTheMinimumLength() {
+    fun cutsAtTheFirstSentencePauseAfterTheMinimumLength() {
         val cutter = ChunkCutter(minFrames = 200, maxFrames = 300)
-        // Talking with a pause at frame 100 (too early to cut) and another at frame 230.
-        val frames = List(100) { loud } + List(3) { quiet } + List(127) { loud } + List(3) { quiet } + List(100) { loud }
-        val cuts = run(cutter, frames)
-        assertEquals(listOf(232 to Decision.CUT_SEND), cuts)
+        // Talking with a pause at frame 100 (too early to cut), a gap between words at frame 210
+        // (too short to be the end of a sentence) and a real pause at frame 230.
+        val frames = List(100) { loud } + List(5) { quiet } + List(105) { loud } + List(2) { quiet } +
+            List(18) { loud } + List(5) { quiet } + List(100) { loud }
+        assertEquals(listOf(234 to Decision.CUT_SEND), run(cutter, frames))
+    }
+
+    @Test
+    fun lateInThePieceAGapBetweenWordsIsEnough() {
+        val cutter = ChunkCutter(minFrames = 200, maxFrames = 300)
+        // Nobody pauses for a full sentence break; past the midpoint a 200 ms gap ends the piece.
+        val frames = List(260) { loud } + List(2) { quiet } + List(100) { loud }
+        assertEquals(262 to Decision.CUT_SEND, run(cutter, frames).first())
     }
 
     @Test

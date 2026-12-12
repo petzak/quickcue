@@ -1,6 +1,8 @@
 package app.quickcue
 
+import app.quickcue.ai.Agent
 import app.quickcue.ai.AiError
+import app.quickcue.ai.LineSpeaker
 import app.quickcue.ai.Strategist
 import app.quickcue.ai.Unclear
 import app.quickcue.ai.StrategistProvider
@@ -52,6 +54,9 @@ class MeetingEngine(
     private val now: () -> Long = System::currentTimeMillis,
     private val debounceMs: Long = 1500,
     private val speechBatchMs: Long = 20_000,
+    /** Whether the agent may quietly correct speaker names from the flow of the conversation. */
+    private val smartSpeakers: suspend () -> Boolean = { false },
+    private val reviewIntervalMs: Long = 60_000,
 ) {
     private val _state = MutableStateFlow(EngineState())
     val state: StateFlow<EngineState> = _state
@@ -60,6 +65,13 @@ class MeetingEngine(
     private var pending: Job? = null
     private var retry: Job? = null
     private var speechBatch: Job? = null
+
+    private val reviewLock = Mutex()
+    private var reviewJob: Job? = null
+    private var reviewAgain = false
+    private var lastReviewAt = 0L
+    /** Speaker names the user replaced this meeting, so a check that started earlier can't bring one back. */
+    private val renamed = mutableMapOf<String, String>()
 
     suspend fun startSession(vibe: String, brief: String, captureMode: String = "NOTES"): Long {
         clearBanner()
@@ -94,6 +106,10 @@ class MeetingEngine(
         val t = now()
         val ids = clean.map { dao.insertSegment(TranscriptSegment(sessionId = sessionId, text = it, source = SOURCE_AUDIO, createdAt = t)) }
         scope.launch { sync(sessionId, force = false) }
+        if (t - lastReviewAt >= reviewIntervalMs) {
+            lastReviewAt = t
+            scope.launch { reviewSpeakers(sessionId, wide = false) }
+        }
         return ids
     }
 
@@ -102,15 +118,16 @@ class MeetingEngine(
      * already in use merges the two. A correction note is added so the AI fixes names it has
      * already written into the cards and the ledger.
      */
-    suspend fun renameSpeaker(sessionId: Long, from: String, to: String) {
+    suspend fun renameSpeaker(sessionId: Long, from: String, to: String): Int {
         val old = from.trim(); val new = cleanSpeaker(to)
-        if (old.isEmpty() || new.isEmpty() || old == new) return
+        if (old.isEmpty() || new.isEmpty() || old == new) return 0
         var changed = 0
         dao.transcriptOnce(sessionId).forEach { seg ->
             val parts = splitSpeaker(seg) ?: return@forEach
-            if (parts.first == old) { dao.updateSegmentText(seg.id, "$new: ${parts.second}"); changed++ }
+            if (parts.first.equals(old, ignoreCase = true)) { dao.updateSegmentText(seg.id, "$new: ${parts.second}"); changed++ }
         }
-        if (changed == 0) return
+        if (changed == 0) return 0
+        renamed[old.lowercase()] = new
         dao.insertSegment(
             TranscriptSegment(
                 sessionId = sessionId, source = SOURCE_CORRECTION, createdAt = now(),
@@ -118,6 +135,8 @@ class MeetingEngine(
             )
         )
         scheduleSync(sessionId)
+        scheduleReview(sessionId)
+        return changed
     }
 
     /** Syncs shortly after the latest change, so a burst of edits goes out as one request. */
@@ -161,8 +180,102 @@ class MeetingEngine(
         val new = cleanSpeaker(to)
         val seg = dao.transcriptOnce(sessionId).find { it.id == segmentId } ?: return
         val parts = splitSpeaker(seg) ?: return
-        if (new.isEmpty() || parts.first == new) return
-        dao.updateSegmentText(seg.id, "$new: ${parts.second}")
+        if (new.isEmpty()) return
+        // Locked even when the name is unchanged: tapping it and keeping it is the user confirming it.
+        dao.updateSegmentSpeaker(seg.id, "$new: ${parts.second}", locked = true)
+        if (parts.first != new) scheduleReview(sessionId)
+    }
+
+    /**
+     * Sets the speaker on specific lines. [byUser] lines are locked; automatic fixes never touch a
+     * locked line. Returns how many lines changed.
+     */
+    suspend fun applyLineSpeakers(sessionId: Long, fixes: List<LineSpeaker>, byUser: Boolean): Int {
+        if (fixes.isEmpty()) return 0
+        val byId = dao.transcriptOnce(sessionId).associateBy { it.id }
+        var changed = 0
+        for (fix in fixes.distinctBy { it.line }) {
+            val seg = byId[fix.line] ?: continue
+            val parts = splitSpeaker(seg) ?: continue
+            if (seg.speakerLocked && !byUser) continue
+            var new = cleanSpeaker(fix.speaker)
+            if (!byUser) new = renamed[new.lowercase()] ?: new
+            if (new.isEmpty() || (parts.first == new && !byUser)) continue
+            dao.updateSegmentSpeaker(seg.id, "$new: ${parts.second}", locked = byUser || seg.speakerLocked)
+            if (parts.first != new) changed++
+        }
+        return changed
+    }
+
+    /** Replaces a misheard word or name everywhere in the transcript and tells the AI. Returns how many lines changed. */
+    suspend fun fixWord(sessionId: Long, wrong: String, right: String): Int {
+        val old = wrong.trim(); val new = Unclear.strip(right).trim()
+        if (old.length < 2 || new.isEmpty() || old == new) return 0
+        // Whole words only, so fixing "Cas" never touches "Castro".
+        val pattern = Regex("(?<![\\p{L}\\p{N}])" + Regex.escape(old) + "(?![\\p{L}\\p{N}])", RegexOption.IGNORE_CASE)
+        var changed = 0
+        dao.transcriptOnce(sessionId).forEach { seg ->
+            if (seg.source == SOURCE_CORRECTION) return@forEach
+            val fixed = pattern.replace(seg.text) { new }
+            if (fixed != seg.text) { dao.updateSegmentText(seg.id, fixed); changed++ }
+        }
+        dao.insertSegment(
+            TranscriptSegment(
+                sessionId = sessionId, source = SOURCE_CORRECTION, createdAt = now(),
+                text = "[Correction: \"$old\" was misheard and should read \"$new\". Use \"$new\" from now on, including in existing items.]",
+            )
+        )
+        scheduleSync(sessionId)
+        return changed
+    }
+
+    private fun scheduleReview(sessionId: Long) {
+        reviewJob?.cancel()
+        reviewJob = scope.launch {
+            delay(debounceMs)
+            scope.launch { reviewSpeakers(sessionId, wide = true) }
+        }
+    }
+
+    /**
+     * Asks the agent to re-read who said what, using the flow of the conversation and the user's
+     * corrections, and applies the speaker fixes it is confident about. Runs after each correction
+     * (over the whole meeting) and about once a minute while new speech arrives (over recent lines).
+     * Failures are silent: the labels simply stay as they are.
+     */
+    suspend fun reviewSpeakers(sessionId: Long, wide: Boolean) {
+        if (!smartSpeakers()) return
+        if (!reviewLock.tryLock()) { reviewAgain = true; return }
+        try {
+            var everything = wide
+            while (true) {
+                reviewAgain = false
+                val session = dao.sessionOnce(sessionId) ?: return
+                val all = dao.transcriptOnce(sessionId)
+                val spoken = all.filter { it.source == SOURCE_AUDIO }
+                if (spoken.size < 2) return
+                val window = spoken.takeLast(if (everything) REVIEW_WIDE_LINES else REVIEW_RECENT_LINES)
+                val corrections = all.filter { it.source == SOURCE_CORRECTION }.map { it.text.trim('[', ']') }
+                lastReviewAt = now()
+                val review = Agent.parseReview(
+                    provider.structured(
+                        model(),
+                        Agent.reviewSystemPrompt(dao.aboutMeOnce(), session.vibe, session.briefMarkdown),
+                        Agent.reviewUserMessage(corrections, window, omitted = window.size < spoken.size),
+                        Agent.reviewSchema,
+                        maxTokens = 8000,
+                    )
+                )
+                val allowed = window.map { it.id }.toSet()
+                applyLineSpeakers(sessionId, review.fixes.filter { it.line in allowed }, byUser = false)
+                if (!reviewAgain) return
+                everything = true
+            }
+        } catch (e: AiError) {
+            // Not worth a banner: cues and transcription are unaffected.
+        } finally {
+            reviewLock.unlock()
+        }
     }
 
     /**
@@ -221,6 +334,7 @@ class MeetingEngine(
                             synced = segments.filter { it.isSynced },
                             fresh = fresh,
                             isFinalPass = finalPass,
+                            notes = notes(sessionId),
                         ),
                     )
                     apply(sessionId, update)
@@ -293,19 +407,48 @@ class MeetingEngine(
         }
     }
 
-    /** Answers a private question. The answer is saved; a failure comes back as the error text. */
+    private suspend fun notes(sessionId: Long) = dao.qaOnce(sessionId).map { it.savedNote }.filter { it.isNotBlank() }
+
+    /**
+     * Handles one private message to the meeting agent: a question, a note to self, a direction, a
+     * transcript correction or a request to skip questions. What the agent decided is applied here
+     * and the exchange is saved. A failure comes back as the error text and nothing is saved.
+     */
     suspend fun askPrivately(sessionId: Long, question: String): Result<String> {
         val session = dao.sessionOnce(sessionId) ?: return Result.failure(IllegalStateException("No meeting"))
         _state.update { it.copy(asking = true) }
         return try {
-            val answer = provider.ask(
-                model(),
-                Strategist.qaSystemPrompt(dao.aboutMeOnce(), session.vibe, session.briefMarkdown),
-                Strategist.qaUserMessage(
-                    dao.ledgerOnce(sessionId), dao.signalsOnce(sessionId), dao.transcriptOnce(sessionId), question,
-                ),
+            val signals = dao.signalsOnce(sessionId)
+            val reply = Agent.parseReply(
+                provider.structured(
+                    model(),
+                    Agent.chatSystemPrompt(dao.aboutMeOnce(), session.vibe, session.briefMarkdown),
+                    Agent.chatUserMessage(dao.ledgerOnce(sessionId), signals, notes(sessionId), dao.transcriptOnce(sessionId), question),
+                    Agent.replySchema,
+                )
             )
-            dao.insertQa(PrivateQaEntry(sessionId = sessionId, question = question.trim(), answer = answer, createdAt = now()))
+            val done = mutableListOf<String>()
+            reply.renameSpeakers.forEach {
+                val n = renameSpeaker(sessionId, it.from, it.to)
+                if (n > 0) done += "Renamed ${it.from.trim()} to ${cleanSpeaker(it.to)} on $n ${lines(n)}."
+            }
+            applyLineSpeakers(sessionId, reply.lineSpeakers, byUser = true).let { n ->
+                if (n > 0) { done += "Changed the speaker on $n ${lines(n)}."; scheduleReview(sessionId) }
+            }
+            reply.fixWords.forEach {
+                val n = fixWord(sessionId, it.wrong, it.right)
+                if (n > 0) done += "Changed \"${it.wrong.trim()}\" to \"${it.right.trim()}\" on $n ${lines(n)}."
+            }
+            val onScreen = Agent.onScreenQuestions(signals)
+            val skipped = reply.skipQuestions.distinct().mapNotNull { onScreen.getOrNull(it - 1) }
+            skipped.forEach { dao.dismissSignal(it.id) }
+            if (skipped.isNotEmpty()) done += "Skipped ${skipped.size} ${if (skipped.size == 1) "question" else "questions"}."
+            val note = reply.note.trim()
+            val answer = (listOf(reply.reply.trim()) + done).filter { it.isNotEmpty() }.joinToString("\n")
+                .ifEmpty { if (note.isNotEmpty()) "Saved." else "Done." }
+            dao.insertQa(
+                PrivateQaEntry(sessionId = sessionId, question = question.trim(), answer = answer, createdAt = now(), savedNote = note)
+            )
             Result.success(answer)
         } catch (e: AiError) {
             Result.failure(e)
@@ -313,6 +456,8 @@ class MeetingEngine(
             _state.update { it.copy(asking = false) }
         }
     }
+
+    private fun lines(n: Int) = if (n == 1) "line" else "lines"
 
     /**
      * Ends the meeting. Tries one last ledger reconciliation, but never lets a slow or failing AI
@@ -322,6 +467,7 @@ class MeetingEngine(
         pending?.cancel()
         retry?.cancel()
         speechBatch?.cancel()
+        reviewJob?.cancel()
         val hasTranscript = dao.transcriptOnce(sessionId).isNotEmpty()
         if (hasTranscript) {
             withTimeoutOrNull(FINISH_TIMEOUT_MS) { sync(sessionId, force = true, finalPass = true) }
@@ -329,6 +475,7 @@ class MeetingEngine(
         dao.sessionOnce(sessionId)?.let {
             dao.updateSession(it.copy(status = SessionStatus.COMPLETED, endedAt = now()))
         }
+        renamed.clear()
         _state.update { EngineState() }
     }
 
@@ -350,6 +497,12 @@ class MeetingEngine(
         const val SOURCE_SPEECH = "SPEECH"
         const val SOURCE_CORRECTION = "CORRECTION"
         const val MAX_SPEAKER_CHARS = 40
+        const val REVIEW_RECENT_LINES = 80
+        const val REVIEW_WIDE_LINES = 250
+
+        /** Labels the transcriber gives a voice it could not name: "Speaker 3", "Unknown", "Speaker". */
+        private val unnamed = Regex("^(speaker|unknown|unidentified|person|voice)(\\s*\\d+)?(\\s+speaker)?$", RegexOption.IGNORE_CASE)
+        fun isUnnamed(speaker: String) = unnamed.matches(speaker.trim())
 
         /** Splits a transcribed line into (speaker, words). Null for notes, captions and corrections. */
         fun splitSpeaker(segment: TranscriptSegment): Pair<String, String>? {
@@ -359,29 +512,67 @@ class MeetingEngine(
             return label to segment.text.substring(label.length + 2)
         }
 
-        private val attendeeHeader = Regex(
-            "^[\\s>#*\\-•]*(attendees|attending|participants|invitees|people|present|with|who(?:'|’)?s (?:attending|here|on the call|in the room))\\**\\s*[:\\-–]\\s*(.*)$",
+        private val attendeeHeading = Regex(
+            "^[\\s>#*\\-•]*(attendees|attending|participants|invitees|who(?:'|’)?s (?:attending|here|on the call|in the room))\\b([^:]{0,40})(?::\\s*(.*))?$",
             RegexOption.IGNORE_CASE,
         )
+        private val attendeeInline = Regex("^[\\s>#*\\-•]*(with|people|present)\\**\\s*:\\s*(.+)$", RegexOption.IGNORE_CASE)
         private val bullet = Regex("^\\s*[-*•]\\s+(.+)$")
+        private val groupLabel = Regex("^[^:]{1,40}:\\s*$")
+        private val itemLabel = Regex("^[A-Za-z ]{1,20}:\\s*(.+)$")
 
         /**
-         * Names from a line in the brief such as "Attendees: Dana (PM), Sam and Priya", or from a
-         * bulleted list under such a heading. Offered as one-tap choices when fixing a speaker.
+         * People named in the brief's attendee list, offered as one-tap choices when fixing a
+         * speaker. Reads a line such as "Attendees: Dana (PM), Sam and Priya", and also a heading
+         * such as "## Attendees & Roles" followed by bullets like "- Dana Li - organizer", with
+         * group labels ("Vendor:") and several names on one bullet.
          */
         fun attendeeNames(brief: String): List<String> {
             val lines = brief.lines()
-            val raw = mutableListOf<String>()
-            lines.forEachIndexed { i, line ->
-                val rest = attendeeHeader.find(line)?.groupValues?.get(2)?.replace("*", "")?.trim() ?: return@forEachIndexed
-                if (rest.isNotEmpty()) raw += rest.split(Regex("[,;/&]|\\band\\b", RegexOption.IGNORE_CASE))
-                else lines.drop(i + 1).takeWhile { bullet.matches(it) }.forEach { raw += bullet.find(it)!!.groupValues[1] }
+            val oneLine = mutableListOf<String>()      // "Attendees: Dana (PM) - owns launch, Sam and Priya"
+            val bullets = mutableListOf<String>()      // "- Dana Li - organizer, owns the date; Sam Roe - legal"
+            var i = 0
+            while (i < lines.size) {
+                val line = lines[i++]
+                val inline = attendeeInline.find(line)
+                if (inline != null) { oneLine += inline.groupValues[2]; continue }
+                val heading = attendeeHeading.find(line) ?: continue
+                val rest = heading.groupValues[3].replace("*", "").trim()
+                if (rest.isNotEmpty()) { oneLine += rest; continue }
+                // A list follows: bullets, with optional group labels and single blank lines between.
+                var blanks = 0
+                while (i < lines.size) {
+                    val next = lines[i]
+                    val item = bullet.find(next)?.groupValues?.get(1)
+                    if (item != null) { bullets += item; blanks = 0 }
+                    else if (next.isBlank()) { if (++blanks > 1) break }
+                    else if (groupLabel.matches(next.trim()) && !next.trimStart().startsWith("#")) blanks = 0
+                    else break
+                    i++
+                }
             }
-            return raw.map { item ->
-                // "Dana Li (PM) - owns launch" becomes "Dana Li".
-                cleanSpeaker(item.replace(Regex("\\(.*?\\)|\\[.*?]"), "").split(Regex("\\s[-–—]\\s|:")).first().replace(Regex("[*_`]"), ""))
-            }.filter { it.isNotEmpty() && it.split(' ').size <= 4 && !it.equals("me", true) }.distinct().take(8)
+            val dash = Regex("\\s[-–—]\\s")
+            val listSeparator = Regex("[,/&]|\\band\\b", RegexOption.IGNORE_CASE)
+            // On one line people are separated by commas, each with an optional "- role".
+            val fromLine = oneLine.flatMap { it.split(';').flatMap { part -> part.split(listSeparator) } }.map { it.split(dash).first() }
+            // In a bullet everything after the dash is the role, commas included; a semicolon starts the next person.
+            val fromBullets = bullets.flatMap { item ->
+                // "Possible: Ana Ruiz (declined), Bo Chen" loses its label.
+                val body = itemLabel.find(item.replace("*", ""))?.groupValues?.get(1) ?: item
+                body.split(';').flatMap { part -> part.split(dash).first().split(listSeparator) }
+            }
+            return (fromLine + fromBullets)
+                .map { cleanSpeaker(it.replace(Regex("\\(.*?\\)|\\[.*?]"), "").replace(Regex("[*_`]"), "")) }
+                .filter(::looksLikeName).distinct().take(MAX_ATTENDEES)
         }
+
+        private fun looksLikeName(text: String): Boolean {
+            val words = text.split(' ').filter { it.isNotEmpty() }
+            return words.size in 1..4 && text.none { it.isDigit() } && !text.equals("me", true) &&
+                words.first().first().isUpperCase() && words.last().first().isUpperCase()
+        }
+
+        const val MAX_ATTENDEES = 80
 
         /** A name is one short line with no colon, so it can never be confused with the words after it. */
         fun cleanSpeaker(name: String) =

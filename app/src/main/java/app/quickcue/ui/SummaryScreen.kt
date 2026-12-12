@@ -3,6 +3,12 @@ package app.quickcue.ui
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import app.quickcue.MeetingEngine
+import androidx.compose.material3.Button
+import androidx.compose.material3.AlertDialog
+import android.net.Uri
+import android.content.Intent
+import android.content.ActivityNotFoundException
 import android.widget.Toast
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -58,10 +64,23 @@ fun SummaryScreen(app: QuickCueApp, sessionId: Long, onBack: () -> Unit) {
     val qa by remember(sessionId) { dao.qa(sessionId) }.collectAsStateWithLifecycle(emptyList())
     var showTranscript by rememberSaveable { mutableStateOf(false) }
     var editing by remember { mutableStateOf<LiveTruthItem?>(null) }
+    var sending by rememberSaveable { mutableStateOf<String?>(null) }   // "EMAIL" or "SHARE" while choosing what to include
+    val autoStopped by app.autoStopped.collectAsStateWithLifecycle()
+
+    fun text(includePrivate: Boolean, includeTranscript: Boolean): String? {
+        val s = session ?: return null
+        val full = Export.markdown(s, ledger, signals, qa, transcript, includePrivate, includeTranscript)
+        // Android can't hand very long text to another app; a multi-hour transcript is left out instead of failing.
+        return if (full.length <= MAX_SHARE_CHARS) full
+        else Export.markdown(s, ledger, signals, qa, transcript, includePrivate, includeTranscript = false) +
+            "\n(Transcript left out: too long to send this way. Use Copy instead.)\n"
+    }
 
     Scaffold(
         topBar = {
             BackTopBar("Meeting saved", onBack) {
+                TextButton(enabled = session != null, onClick = { sending = "EMAIL" }) { Text("Email") }
+                TextButton(enabled = session != null, onClick = { sending = "SHARE" }) { Text("Share") }
                 TextButton(
                     enabled = session != null,
                     onClick = {
@@ -102,6 +121,27 @@ fun SummaryScreen(app: QuickCueApp, sessionId: Long, onBack: () -> Unit) {
                             style = MonoLabel,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
+                    }
+                }
+
+                autoStopped?.takeIf { it.first == sessionId }?.let { (_, reason) ->
+                    SectionCard(Modifier.fillMaxWidth()) {
+                        Text(
+                            "QuickCue ended this meeting on its own $reason. You can change that under Smart stop in Settings.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+
+                val notes = qa.filter { it.savedNote.isNotBlank() }
+                if (notes.isNotEmpty()) {
+                    SectionCard(Modifier.fillMaxWidth()) {
+                        Text("My notes", style = MaterialTheme.typography.titleMedium, color = LocalSignals.current.ask)
+                        notes.forEach {
+                            Spacer(Modifier.height(8.dp))
+                            Text(it.savedNote, style = MaterialTheme.typography.bodyLarge)
+                        }
                     }
                 }
 
@@ -166,10 +206,11 @@ fun SummaryScreen(app: QuickCueApp, sessionId: Long, onBack: () -> Unit) {
                     }
                 }
 
-                if (qa.isNotEmpty()) {
+                val asked = qa.filter { it.savedNote.isBlank() }
+                if (asked.isNotEmpty()) {
                     SectionCard(Modifier.fillMaxWidth()) {
                         Text("Private Q&A", style = MaterialTheme.typography.titleMedium, color = LocalSignals.current.ask)
-                        qa.forEach {
+                        asked.forEach {
                             Spacer(Modifier.height(10.dp))
                             Text(it.question, style = MaterialTheme.typography.titleSmall)
                             Text(it.answer, style = MaterialTheme.typography.bodyMedium)
@@ -186,7 +227,7 @@ fun SummaryScreen(app: QuickCueApp, sessionId: Long, onBack: () -> Unit) {
                             }
                         }
                         if (showTranscript) {
-                            transcript.forEach {
+                            transcript.filter { it.source != MeetingEngine.SOURCE_CORRECTION }.forEach {
                                 Spacer(Modifier.height(8.dp))
                                 Text(unclearHighlighted(it.text, LocalSignals.current.watch), style = MaterialTheme.typography.bodyMedium)
                             }
@@ -198,6 +239,28 @@ fun SummaryScreen(app: QuickCueApp, sessionId: Long, onBack: () -> Unit) {
         }
     }
 
+    sending?.let { how ->
+        SendDialog(
+            email = how == "EMAIL",
+            onDismiss = { sending = null },
+            onSend = { includePrivate, includeTranscript ->
+                sending = null
+                val body = text(includePrivate, includeTranscript) ?: return@SendDialog
+                val subject = session?.title ?: "QuickCue meeting"
+                val intent = if (how == "EMAIL") {
+                    // "mailto:" limits the choice to email apps; the recipient is filled in there.
+                    Intent(Intent.ACTION_SENDTO, Uri.parse("mailto:"))
+                } else {
+                    Intent(Intent.ACTION_SEND).setType("text/plain")
+                }.putExtra(Intent.EXTRA_SUBJECT, subject).putExtra(Intent.EXTRA_TEXT, body)
+                try {
+                    context.startActivity(if (how == "EMAIL") intent else Intent.createChooser(intent, "Share meeting"))
+                } catch (e: ActivityNotFoundException) {
+                    Toast.makeText(context, "No email app found. Use Share or Copy instead.", Toast.LENGTH_LONG).show()
+                }
+            },
+        )
+    }
     editing?.let { item ->
         EditLedgerDialog(
             item = item,
@@ -206,4 +269,41 @@ fun SummaryScreen(app: QuickCueApp, sessionId: Long, onBack: () -> Unit) {
             onDismiss = { editing = null },
         )
     }
+}
+
+/** Longest text handed to another app. Android fails the hand-off well before a megabyte. */
+private const val MAX_SHARE_CHARS = 200_000
+
+/** Asks what goes into an email or share, because private notes are not always meant for others. */
+@Composable
+private fun SendDialog(email: Boolean, onDismiss: () -> Unit, onSend: (includePrivate: Boolean, includeTranscript: Boolean) -> Unit) {
+    var includeTranscript by rememberSaveable { mutableStateOf(true) }
+    // Off until ticked: what was typed privately should never reach other people by accident.
+    var includePrivate by rememberSaveable { mutableStateOf(false) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(if (email) "Email this meeting" else "Share this meeting") },
+        text = {
+            Column {
+                Text("Decisions, promises and watch outs are always included.", style = MaterialTheme.typography.bodyMedium)
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    Modifier.fillMaxWidth().clickable { includeTranscript = !includeTranscript }.heightIn(min = 48.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Checkbox(checked = includeTranscript, onCheckedChange = { includeTranscript = it })
+                    Text("Full transcript")
+                }
+                Row(
+                    Modifier.fillMaxWidth().clickable { includePrivate = !includePrivate }.heightIn(min = 48.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Checkbox(checked = includePrivate, onCheckedChange = { includePrivate = it })
+                    Text("My notes and private chat")
+                }
+            }
+        },
+        confirmButton = { Button(onClick = { onSend(includePrivate, includeTranscript) }) { Text(if (email) "Open email" else "Share") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+    )
 }

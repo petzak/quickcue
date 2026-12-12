@@ -58,6 +58,12 @@ data class Settings(
     val themeMode: String = "SYSTEM",
     val xlText: Boolean = false,
     val keepScreenOn: Boolean = true,
+    /** Let the agent correct speaker names from the conversation flow (extra AI requests). */
+    val smartSpeakers: Boolean = true,
+    /** Finish the meeting after this many minutes with no speech. 0 turns it off. */
+    val autoStopSilenceMin: Int = 20,
+    /** Finish the meeting after this many minutes in total. 0 turns it off. */
+    val autoStopMaxMin: Int = 240,
 )
 
 /** Encrypts small secrets with an AES-256-GCM key that never leaves the Android Keystore. */
@@ -112,6 +118,9 @@ class Prefs(private val context: Context, private val vault: KeyVault = KeyVault
     private val themeMode = stringPreferencesKey("theme_mode")
     private val xlText = booleanPreferencesKey("xl_text")
     private val keepScreenOn = booleanPreferencesKey("keep_screen_on")
+    private val smartSpeakers = booleanPreferencesKey("smart_speakers")
+    private val autoStopSilence = intPreferencesKey("auto_stop_silence_min")
+    private val autoStopMax = intPreferencesKey("auto_stop_max_min")
 
     val settings: Flow<Settings> = context.dataStore.data.map { p ->
         Settings(
@@ -126,6 +135,9 @@ class Prefs(private val context: Context, private val vault: KeyVault = KeyVault
             themeMode = p[themeMode] ?: "SYSTEM",
             xlText = p[xlText] ?: false,
             keepScreenOn = p[keepScreenOn] ?: true,
+            smartSpeakers = p[smartSpeakers] ?: true,
+            autoStopSilenceMin = p[autoStopSilence] ?: 20,
+            autoStopMaxMin = p[autoStopMax] ?: 240,
         )
     }
 
@@ -158,4 +170,7 @@ class Prefs(private val context: Context, private val vault: KeyVault = KeyVault
     suspend fun setThemeMode(mode: String) = context.dataStore.edit { it[themeMode] = mode }
     suspend fun setXlText(on: Boolean) = context.dataStore.edit { it[xlText] = on }
     suspend fun setKeepScreenOn(on: Boolean) = context.dataStore.edit { it[keepScreenOn] = on }
+    suspend fun setSmartSpeakers(on: Boolean) = context.dataStore.edit { it[smartSpeakers] = on }
+    suspend fun setAutoStopSilence(minutes: Int) = context.dataStore.edit { it[autoStopSilence] = minutes }
+    suspend fun setAutoStopMax(minutes: Int) = context.dataStore.edit { it[autoStopMax] = minutes }
 }
