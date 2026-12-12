@@ -8,11 +8,15 @@ import androidx.compose.ui.test.onLast
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.performTextReplacement
+import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.hasSetTextAction
 import app.quickcue.data.AboutMeProfile
 import app.quickcue.data.LiveTruthItem
 import app.quickcue.data.SignalItem
 import app.quickcue.data.Vibe
+import app.quickcue.data.TranscriptSegment
+import app.quickcue.data.CaptureMode
 import com.github.takahirom.roborazzi.captureRoboImage
 import kotlinx.coroutines.runBlocking
 import org.junit.Rule
@@ -63,11 +67,22 @@ class ScreensSmokeTest {
         shot("01-launchpad-first-run")
 
         rule.onNodeWithContentDescription("Settings").performClick()
-        waitFor("Test connection")
+        waitFor("Test Claude")
         shot("02-settings")
+        rule.onNodeWithText("Test Gemini").performScrollTo().assertExists()
+        rule.onNodeWithText("High").assertExists()
+        shot("02b-settings-gemini")
         rule.activityRule.scenario.onActivity { it.onBackPressedDispatcher.onBackPressed() }
 
-        rule.onNodeWithText("Start meeting").performClick()
+        // Desk audio is the default and needs a Gemini key, so the button says what is missing.
+        waitFor("Add your Gemini API key")
+        rule.onNodeWithText("Add Gemini key to start").performScrollTo().assertExists()
+        shot("02c-launchpad-listening-modes")
+        rule.onNodeWithText("Live captions").performScrollTo().performClick()
+        waitFor("Start listening")
+        rule.onNodeWithText("Typed notes").performScrollTo().performClick()
+        waitFor("Start meeting")
+        rule.onNodeWithText("Start meeting").performScrollTo().performClick()
         waitFor("ASK THIS NEXT")
         rule.onNodeWithText("All clear").assertExists()
         shot("03-live-empty")
@@ -86,6 +101,55 @@ class ScreensSmokeTest {
         }
         waitFor("Add your Claude API key in Settings")
         shot("05-live-missing-key-banner")
+        runBlocking { app.prefs.setCaptureMode(CaptureMode.CHUNK) }
+    }
+
+    @Test
+    @Config(qualifiers = "w412dp-h915dp-night-xxhdpi")
+    fun speakerNamesCanBeCorrectedLive() {
+        val id = runBlocking {
+            val id = app.engine.startSession(Vibe.PROJECT_DELIVERY, "", CaptureMode.CHUNK)
+            listOf(
+                "Speaker 1: Legal still hasn't signed off on the new terms.",
+                "Me: What has to be true for sign-off this week?",
+                "Speaker 2: I can chase them today.",
+                "Speaker 1: Then March 17 holds.",
+            ).forEach {
+                app.db.dao().insertSegment(TranscriptSegment(sessionId = id, text = it, source = MeetingEngine.SOURCE_AUDIO, createdAt = 1, isSynced = true))
+            }
+            id
+        }
+        waitFor("MEETING IN PROGRESS")
+        rule.onNodeWithText("MEETING IN PROGRESS").performScrollTo().performClick()
+        waitFor("MIC OFF")
+        rule.onNodeWithText("Transcript").performClick()
+        waitFor("Then March 17 holds.")
+        shot("11-transcript-speakers")
+
+        rule.onAllNodesWithText("Speaker 1")[0].performClick()
+        waitFor("Who said this?")
+        rule.onNode(hasSetTextAction() and androidx.compose.ui.test.hasText("Speaker 1")).performTextReplacement("Dana")
+        shot("12-speaker-dialog")
+        rule.onNodeWithText("Rename \"Speaker 1\" everywhere").performClick()
+        rule.waitUntil(5000) { rule.onAllNodesWithText("Dana").fetchSemanticsNodes().size == 2 }
+        rule.onAllNodesWithText("Speaker 1").assertCountEquals(0)
+
+        // One line only: Speaker 2's line was really the user.
+        rule.onNodeWithText("Speaker 2").performClick()
+        waitFor("Who said this?")
+        rule.onAllNodesWithText("Me").onLast().performClick()          // the suggestion chip
+        rule.onNodeWithText("Just this line").performClick()
+        rule.waitUntil(5000) { rule.onAllNodesWithText("Speaker 2").fetchSemanticsNodes().isEmpty() }
+        shot("13-transcript-corrected")
+
+        val lines = runBlocking { app.db.dao().transcriptOnce(id) }.map { it.text }
+        assert(lines.take(4) == listOf(
+            "Dana: Legal still hasn't signed off on the new terms.",
+            "Me: What has to be true for sign-off this week?",
+            "Me: I can chase them today.",
+            "Dana: Then March 17 holds.",
+        )) { lines }
+        assert(lines[4].contains("\"Speaker 1\" is Dana")) { lines }
     }
 
     @Test

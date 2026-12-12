@@ -50,6 +50,7 @@ class MeetingEngine(
     private val scope: CoroutineScope,
     private val now: () -> Long = System::currentTimeMillis,
     private val debounceMs: Long = 1500,
+    private val speechBatchMs: Long = 20_000,
 ) {
     private val _state = MutableStateFlow(EngineState())
     val state: StateFlow<EngineState> = _state
@@ -57,15 +58,16 @@ class MeetingEngine(
     private val syncLock = Mutex()
     private var pending: Job? = null
     private var retry: Job? = null
+    private var speechBatch: Job? = null
 
-    suspend fun startSession(vibe: String, brief: String): Long {
+    suspend fun startSession(vibe: String, brief: String, captureMode: String = "NOTES"): Long {
         clearBanner()
         val started = now()
         val title = "Meeting · " + SimpleDateFormat("MMM d, h:mm a", Locale.getDefault()).format(Date(started))
         return dao.insertSession(
             MeetingSession(
                 title = title, vibe = vibe, briefMarkdown = brief.trim(),
-                providerUsed = Provider.CLAUDE, captureMode = "NOTES", startedAt = started,
+                providerUsed = Provider.CLAUDE, captureMode = captureMode, startedAt = started,
             )
         )
     }
@@ -81,6 +83,69 @@ class MeetingEngine(
         pending = scope.launch {
             delay(debounceMs)
             scope.launch { sync(sessionId, force = false) }
+        }
+    }
+
+    /** Saves transcribed speech (one line per speaker turn) and syncs right away. Returns the saved rows' ids. */
+    suspend fun addTranscript(sessionId: Long, lines: List<String>): List<Long> {
+        val clean = lines.map { it.trim() }.filter { it.isNotEmpty() }
+        if (clean.isEmpty()) return emptyList()
+        val t = now()
+        val ids = clean.map { dao.insertSegment(TranscriptSegment(sessionId = sessionId, text = it, source = SOURCE_AUDIO, createdAt = t)) }
+        scope.launch { sync(sessionId, force = false) }
+        return ids
+    }
+
+    /**
+     * Corrects a speaker name on every transcribed line of the meeting. Renaming to a name that is
+     * already in use merges the two. A correction note is added so the AI fixes names it has
+     * already written into the cards and the ledger.
+     */
+    suspend fun renameSpeaker(sessionId: Long, from: String, to: String) {
+        val old = from.trim(); val new = cleanSpeaker(to)
+        if (old.isEmpty() || new.isEmpty() || old == new) return
+        var changed = 0
+        dao.transcriptOnce(sessionId).forEach { seg ->
+            val parts = splitSpeaker(seg) ?: return@forEach
+            if (parts.first == old) { dao.updateSegmentText(seg.id, "$new: ${parts.second}"); changed++ }
+        }
+        if (changed == 0) return
+        dao.insertSegment(
+            TranscriptSegment(
+                sessionId = sessionId, source = SOURCE_CORRECTION, createdAt = now(),
+                text = "[Correction: the speaker shown as \"$old\" is $new. Use $new from now on, including in existing items.]",
+            )
+        )
+        pending?.cancel()
+        pending = scope.launch {
+            delay(debounceMs)
+            scope.launch { sync(sessionId, force = false) }
+        }
+    }
+
+    /** Corrects the speaker of one transcribed line only. */
+    suspend fun relabelLine(segmentId: Long, sessionId: Long, to: String) {
+        val new = cleanSpeaker(to)
+        val seg = dao.transcriptOnce(sessionId).find { it.id == segmentId } ?: return
+        val parts = splitSpeaker(seg) ?: return
+        if (new.isEmpty() || parts.first == new) return
+        dao.updateSegmentText(seg.id, "$new: ${parts.second}")
+    }
+
+    /**
+     * Saves a live caption. Captions arrive every few seconds, so instead of syncing on each one
+     * they are batched: the first caption starts a timer and everything heard until it fires goes
+     * out together.
+     */
+    suspend fun addSpeech(sessionId: Long, text: String) {
+        val clean = text.trim()
+        if (clean.isEmpty()) return
+        dao.insertSegment(TranscriptSegment(sessionId = sessionId, text = clean, source = SOURCE_SPEECH, createdAt = now()))
+        if (speechBatch?.isActive != true) {
+            speechBatch = scope.launch {
+                delay(speechBatchMs)
+                scope.launch { sync(sessionId, force = false) }
+            }
         }
     }
 
@@ -223,6 +288,7 @@ class MeetingEngine(
     suspend fun finish(sessionId: Long) {
         pending?.cancel()
         retry?.cancel()
+        speechBatch?.cancel()
         val hasTranscript = dao.transcriptOnce(sessionId).isNotEmpty()
         if (hasTranscript) {
             withTimeoutOrNull(FINISH_TIMEOUT_MS) { sync(sessionId, force = true, finalPass = true) }
@@ -234,7 +300,7 @@ class MeetingEngine(
     }
 
     private fun bannerFor(e: AiError): Banner = when (e) {
-        is AiError.MissingKey -> Banner(BannerKind.MISSING_KEY, "Add your Claude API key in Settings to get live cues. Your notes are being saved.")
+        is AiError.MissingKey -> Banner(BannerKind.MISSING_KEY, "Add your ${e.provider} API key in Settings to get live cues. Your notes are being saved.")
         is AiError.Auth -> Banner(BannerKind.AUTH, "Your API key was rejected. Check it in Settings. Your notes are being saved.")
         is AiError.RateLimited -> Banner(BannerKind.RATE_LIMIT, "Rate limit reached. Trying again in ${e.retryAfterSeconds}s.")
         is AiError.Offline -> Banner(BannerKind.OFFLINE, "You're offline. Notes are saved and cues will catch up when you reconnect.")
@@ -247,5 +313,21 @@ class MeetingEngine(
 
     companion object {
         const val FINISH_TIMEOUT_MS = 25_000L
+        const val SOURCE_AUDIO = "AUDIO"
+        const val SOURCE_SPEECH = "SPEECH"
+        const val SOURCE_CORRECTION = "CORRECTION"
+        const val MAX_SPEAKER_CHARS = 40
+
+        /** Splits a transcribed line into (speaker, words). Null for notes, captions and corrections. */
+        fun splitSpeaker(segment: TranscriptSegment): Pair<String, String>? {
+            if (segment.source != SOURCE_AUDIO) return null
+            val label = segment.text.substringBefore(": ", "")
+            if (label.isBlank() || label.length > MAX_SPEAKER_CHARS) return null
+            return label to segment.text.substring(label.length + 2)
+        }
+
+        /** A name is one short line with no colon, so it can never be confused with the words after it. */
+        fun cleanSpeaker(name: String) =
+            name.replace(':', ' ').replace(Regex("\\s+"), " ").trim().take(MAX_SPEAKER_CHARS)
     }
 }

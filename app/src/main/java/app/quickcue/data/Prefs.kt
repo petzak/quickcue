@@ -4,7 +4,9 @@ import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
+import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
+import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
@@ -23,11 +25,35 @@ object Provider {
     const val CLAUDE = "CLAUDE"
 }
 
+/** How a meeting is captured. Stored on the session as captureMode. */
+object CaptureMode {
+    /** Records the room and sends 20 to 30 second pieces to Gemini for a speaker-labeled transcript. */
+    const val CHUNK = "CHUNK"
+    /** Android's own speech recognizer: instant captions, no recording, no speaker labels. */
+    const val SPEECH = "SPEECH"
+    /** No microphone. The user types or pastes notes. */
+    const val NOTES = "NOTES"
+    fun label(mode: String) = when (mode) {
+        CHUNK -> "Desk audio"
+        SPEECH -> "Live captions"
+        else -> "Typed notes"
+    }
+}
+
 const val DEFAULT_CLAUDE_MODEL = "claude-opus-5-5"
+const val DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
 
 data class Settings(
     val claudeModel: String = DEFAULT_CLAUDE_MODEL,
     val hasClaudeKey: Boolean = false,
+    val geminiModel: String = DEFAULT_GEMINI_MODEL,
+    val hasGeminiKey: Boolean = false,
+    /** "low", "medium" or "high". */
+    val geminiThinking: String = "medium",
+    val captureMode: String = CaptureMode.CHUNK,
+    /** Target length of each audio piece sent for transcription. */
+    val chunkSeconds: Int = 25,
+    val consentAcknowledged: Boolean = false,
     /** "SYSTEM", "DARK" or "LIGHT". */
     val themeMode: String = "SYSTEM",
     val xlText: Boolean = false,
@@ -77,6 +103,12 @@ class KeyVault {
 class Prefs(private val context: Context, private val vault: KeyVault = KeyVault()) {
     private val claudeKeyEnc = stringPreferencesKey("claude_key_enc")
     private val claudeModel = stringPreferencesKey("claude_model")
+    private val geminiKeyEnc = stringPreferencesKey("gemini_key_enc")
+    private val geminiModel = stringPreferencesKey("gemini_model")
+    private val geminiThinking = stringPreferencesKey("gemini_thinking")
+    private val captureMode = stringPreferencesKey("capture_mode")
+    private val chunkSeconds = intPreferencesKey("chunk_seconds")
+    private val consentAck = booleanPreferencesKey("consent_ack")
     private val themeMode = stringPreferencesKey("theme_mode")
     private val xlText = booleanPreferencesKey("xl_text")
     private val keepScreenOn = booleanPreferencesKey("keep_screen_on")
@@ -85,6 +117,12 @@ class Prefs(private val context: Context, private val vault: KeyVault = KeyVault
         Settings(
             claudeModel = p[claudeModel]?.takeIf { it.isNotBlank() } ?: DEFAULT_CLAUDE_MODEL,
             hasClaudeKey = !p[claudeKeyEnc].isNullOrEmpty(),
+            geminiModel = p[geminiModel]?.takeIf { it.isNotBlank() } ?: DEFAULT_GEMINI_MODEL,
+            hasGeminiKey = !p[geminiKeyEnc].isNullOrEmpty(),
+            geminiThinking = p[geminiThinking] ?: "medium",
+            captureMode = p[captureMode] ?: CaptureMode.CHUNK,
+            chunkSeconds = p[chunkSeconds] ?: 25,
+            consentAcknowledged = p[consentAck] ?: false,
             themeMode = p[themeMode] ?: "SYSTEM",
             xlText = p[xlText] ?: false,
             keepScreenOn = p[keepScreenOn] ?: true,
@@ -92,20 +130,30 @@ class Prefs(private val context: Context, private val vault: KeyVault = KeyVault
     }
 
     /** The decrypted key, or null when none is saved or it can no longer be decrypted. */
-    suspend fun claudeKey(): String? {
-        val stored = context.dataStore.data.first()[claudeKeyEnc] ?: return null
+    private suspend fun readKey(pref: Preferences.Key<String>): String? {
+        val stored = context.dataStore.data.first()[pref] ?: return null
         val plain = vault.decrypt(stored)
-        if (plain == null) context.dataStore.edit { it.remove(claudeKeyEnc) }
+        if (plain == null) context.dataStore.edit { it.remove(pref) }
         return plain
     }
 
-    suspend fun setClaudeKey(key: String) {
+    private suspend fun writeKey(pref: Preferences.Key<String>, key: String) {
         val trimmed = key.trim()
         context.dataStore.edit {
-            if (trimmed.isEmpty()) it.remove(claudeKeyEnc) else it[claudeKeyEnc] = vault.encrypt(trimmed)
+            if (trimmed.isEmpty()) it.remove(pref) else it[pref] = vault.encrypt(trimmed)
         }
     }
 
+    suspend fun claudeKey(): String? = readKey(claudeKeyEnc)
+    suspend fun setClaudeKey(key: String) = writeKey(claudeKeyEnc, key)
+    suspend fun geminiKey(): String? = readKey(geminiKeyEnc)
+    suspend fun setGeminiKey(key: String) = writeKey(geminiKeyEnc, key)
+
+    suspend fun setGeminiModel(model: String) = context.dataStore.edit { it[geminiModel] = model.trim() }
+    suspend fun setGeminiThinking(level: String) = context.dataStore.edit { it[geminiThinking] = level }
+    suspend fun setCaptureMode(mode: String) = context.dataStore.edit { it[captureMode] = mode }
+    suspend fun setChunkSeconds(seconds: Int) = context.dataStore.edit { it[chunkSeconds] = seconds }
+    suspend fun setConsentAcknowledged() = context.dataStore.edit { it[consentAck] = true }
     suspend fun setClaudeModel(model: String) = context.dataStore.edit { it[claudeModel] = model.trim() }
     suspend fun setThemeMode(mode: String) = context.dataStore.edit { it[themeMode] = mode }
     suspend fun setXlText(on: Boolean) = context.dataStore.edit { it[xlText] = on }

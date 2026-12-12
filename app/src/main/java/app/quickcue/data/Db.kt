@@ -198,6 +198,9 @@ interface QuickCueDao {
     @Insert
     suspend fun insertSegment(segment: TranscriptSegment): Long
 
+    @Query("UPDATE TranscriptSegment SET text = :text WHERE id = :id")
+    suspend fun updateSegmentText(id: Long, text: String)
+
     @Query("UPDATE TranscriptSegment SET isSynced = 1 WHERE id IN (:ids)")
     suspend fun markSynced(ids: List<Long>)
 

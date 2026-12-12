@@ -197,6 +197,53 @@ class MeetingEngineTest {
     }
 
     @Test
+    fun transcribedSpeechSyncsRightAwayAndCaptionsAreBatched() = runTest {
+        val dao = FakeDao(); val provider = FakeProvider()
+        val engine = MeetingEngine(dao, provider, model = { "m" }, scope = this, now = { 1000L }, speechBatchMs = 20_000)
+        val id = engine.startSession(Vibe.PROJECT_DELIVERY, "", "CHUNK")
+        assertEquals("CHUNK", dao.sessions.single().captureMode)
+
+        engine.addTranscript(id, listOf("Dana: Launch moves to March 17.", " ", "Me: Okay."))
+        advanceUntilIdle()
+        assertEquals(1, provider.userMessages.size)
+        assertTrue(provider.userMessages[0].contains("Dana: Launch moves to March 17.\nMe: Okay."))
+
+        engine.addSpeech(id, "first caption")
+        advanceTimeBy(8_000)
+        engine.addSpeech(id, "second caption")
+        advanceTimeBy(8_000)
+        assertEquals(1, provider.userMessages.size)          // still inside the 20 s batch window
+        advanceUntilIdle()
+        assertEquals(2, provider.userMessages.size)
+        assertTrue(provider.userMessages[1].contains("first caption\nsecond caption"))
+    }
+
+    @Test
+    fun speakerCorrectionsRewriteLinesAndTellTheAi() = runTest {
+        val dao = FakeDao(); val provider = FakeProvider()
+        val engine = MeetingEngine(dao, provider, model = { "m" }, scope = this, now = { 1000L })
+        val id = engine.startSession(Vibe.PROJECT_DELIVERY, "", "CHUNK")
+        val ids = engine.addTranscript(id, listOf("Speaker 1: Hello: all.", "Dana: Hi.", "Speaker 1: Bye."))
+        engine.addNote(id, "Speaker 1: a typed note is never relabeled")
+        advanceUntilIdle()
+        val before = provider.userMessages.size
+
+        engine.renameSpeaker(id, "Speaker 1", " Sam:  Lee ")          // colon and extra spaces are cleaned
+        engine.relabelLine(ids[1], id, "Me")
+        engine.renameSpeaker(id, "Nobody", "X")                       // unknown speaker: nothing happens
+        advanceUntilIdle()
+
+        assertEquals(
+            listOf("Sam Lee: Hello: all.", "Me: Hi.", "Sam Lee: Bye.", "Speaker 1: a typed note is never relabeled"),
+            dao.segments.take(4).map { it.text },
+        )
+        assertEquals(5, dao.segments.size)
+        assertEquals(MeetingEngine.SOURCE_CORRECTION, dao.segments[4].source)
+        assertEquals(before + 1, provider.userMessages.size)
+        assertTrue(provider.userMessages.last().contains("the speaker shown as \"Speaker 1\" is Sam Lee"))
+    }
+
+    @Test
     fun privateQuestionIsAnsweredAndSaved() = runTest {
         val dao = FakeDao(); val provider = FakeProvider()
         val engine = engine(dao, provider)

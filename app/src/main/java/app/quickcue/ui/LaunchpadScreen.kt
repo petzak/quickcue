@@ -1,6 +1,14 @@
 package app.quickcue.ui
 
+import android.Manifest
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
 import android.widget.Toast
+import androidx.core.content.ContextCompat
+import androidx.compose.material3.AlertDialog
+import app.quickcue.data.CaptureMode
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
@@ -77,6 +85,34 @@ fun LaunchpadScreen(
     var vibe by rememberSaveable { mutableStateOf(Vibe.PROJECT_DELIVERY) }
     var brief by rememberSaveable { mutableStateOf("") }
     var starting by rememberSaveable { mutableStateOf(false) }
+    var showConsent by rememberSaveable { mutableStateOf(false) }
+    var showMicDenied by rememberSaveable { mutableStateOf(false) }
+    val mode = settings.captureMode
+    val needsGeminiKey = mode == CaptureMode.CHUNK && !settings.hasGeminiKey
+
+    fun begin(captureMode: String) {
+        starting = true
+        app.scope.launch {
+            val id = app.engine.startSession(vibe, brief, captureMode)
+            app.listener.start(id, captureMode)
+            brief = ""
+            starting = false
+            onLive(id)
+        }
+    }
+
+    val askPermissions = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+        // Notifications are optional; only the microphone decides whether listening can start.
+        if (app.listener.hasMicPermission()) begin(mode) else showMicDenied = true
+    }
+
+    fun requestThenBegin() {
+        val wanted = buildList {
+            add(Manifest.permission.RECORD_AUDIO)
+            if (Build.VERSION.SDK_INT >= 33) add(Manifest.permission.POST_NOTIFICATIONS)
+        }.filter { ContextCompat.checkSelfPermission(context, it) != PackageManager.PERMISSION_GRANTED }
+        if (wanted.isEmpty()) begin(mode) else askPermissions.launch(wanted.toTypedArray())
+    }
 
     val pickBrief = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) scope.launch {
@@ -130,6 +166,9 @@ fun LaunchpadScreen(
                 if (!settings.hasClaudeKey) {
                     ReadinessRow("Add your Claude API key", "Needed for live cues. Takes a minute.", signals.watch, onSettings)
                 }
+                if (needsGeminiKey) {
+                    ReadinessRow("Add your Gemini API key", "Needed to transcribe desk audio with speaker labels.", signals.watch, onSettings)
+                }
                 if (about?.isEmpty != false) {
                     ReadinessRow("Fill in About Me", "Sharper cues when QuickCue knows your role and red lines.", signals.ask, onAboutMe)
                 }
@@ -159,22 +198,51 @@ fun LaunchpadScreen(
                     Spacer(Modifier.height(20.dp))
                     InfoRow("AI", "Claude · ${settings.claudeModel}", onSettings)
                     InfoRow("About Me", if (about?.isEmpty != false) "Not filled in" else about?.role?.ifBlank { "Filled in" } ?: "", onAboutMe)
-                    InfoRow("Listening", "Typed and pasted notes. Microphone arrives in the next build.", null)
+
+                    Spacer(Modifier.height(12.dp))
+                    Text("Listening", style = MaterialTheme.typography.titleMedium)
+                    Spacer(Modifier.height(8.dp))
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf(CaptureMode.CHUNK, CaptureMode.SPEECH, CaptureMode.NOTES).forEach { m ->
+                            FilterChip(
+                                selected = mode == m,
+                                onClick = { app.scope.launch { app.prefs.setCaptureMode(m) } },
+                                label = { Text(CaptureMode.label(m)) },
+                            )
+                        }
+                    }
+                    Text(
+                        when (mode) {
+                            CaptureMode.CHUNK -> "Records the room and has Gemini transcribe it with speaker labels, about every ${settings.chunkSeconds} seconds. Best for laptop speakers and several voices."
+                            CaptureMode.SPEECH -> "Instant captions from your phone's own speech recognition. No recording and no speaker labels."
+                            else -> "No microphone. You type or paste notes in the Transcript drawer."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
 
                     Spacer(Modifier.height(20.dp))
                     Button(
                         enabled = !starting && active == null,
                         onClick = {
-                            starting = true
-                            app.scope.launch {
-                                val id = app.engine.startSession(vibe, brief)
-                                brief = ""
-                                starting = false
-                                onLive(id)
+                            when {
+                                needsGeminiKey -> onSettings()
+                                mode == CaptureMode.NOTES -> begin(mode)
+                                !settings.consentAcknowledged -> showConsent = true
+                                else -> requestThenBegin()
                             }
                         },
                         modifier = Modifier.fillMaxWidth().height(56.dp),
-                    ) { Text(if (active == null) "Start meeting" else "Finish the meeting in progress first") }
+                    ) {
+                        Text(
+                            when {
+                                active != null -> "Finish the meeting in progress first"
+                                needsGeminiKey -> "Add Gemini key to start"
+                                mode == CaptureMode.NOTES -> "Start meeting"
+                                else -> "Start listening"
+                            }
+                        )
+                    }
                 }
 
                 if (recent.isNotEmpty()) {
@@ -207,6 +275,54 @@ fun LaunchpadScreen(
             }
         }
     }
+
+    if (showConsent) {
+        ConsentDialog(
+            recording = mode == CaptureMode.CHUNK,
+            onAccept = {
+                showConsent = false
+                app.scope.launch { app.prefs.setConsentAcknowledged() }
+                requestThenBegin()
+            },
+            onDismiss = { showConsent = false },
+        )
+    }
+    if (showMicDenied) {
+        AlertDialog(
+            onDismissRequest = { showMicDenied = false },
+            title = { Text("Microphone is off for QuickCue") },
+            text = { Text("Without the microphone QuickCue can't listen. You can turn it on in your phone's settings, or run this meeting on typed notes.") },
+            confirmButton = {
+                Button(onClick = {
+                    showMicDenied = false
+                    context.startActivity(
+                        Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", context.packageName, null))
+                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    )
+                }) { Text("Open settings") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showMicDenied = false; begin(CaptureMode.NOTES) }) { Text("Use typed notes") }
+            },
+        )
+    }
+}
+
+@Composable
+private fun ConsentDialog(recording: Boolean, onAccept: () -> Unit, onDismiss: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Before you listen in") },
+        text = {
+            Text(
+                (if (recording) "QuickCue is about to record this meeting on your phone. " else "QuickCue is about to transcribe this meeting. ") +
+                    "Many places and workplaces require everyone's consent before a conversation is recorded or transcribed. " +
+                    "Make sure you're allowed to, and tell people when you should."
+            )
+        },
+        confirmButton = { Button(onClick = onAccept) { Text("I understand") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+    )
 }
 
 @Composable

@@ -9,9 +9,12 @@ Plan: `docs/quickcue_implementation_plan.md`.
 
 - **Milestone 1 (done):** launchpad, About Me, live cards from typed or pasted notes, Ask Privately,
   Claude provider with encrypted bring-your-own key, saved meeting summary.
-- **Milestone 2:** microphone foreground service with audio chunking, on-device speech-to-text,
-  local recording.
-- **Milestone 3:** vault with playback, search and file export; Gemini and OpenAI providers.
+- **Milestone 2 (done):** microphone foreground service that keeps listening with the screen off;
+  desk audio cut at pauses into ~25 s pieces and transcribed by Gemini with speaker labels; live
+  captions with Android's speech recognizer; the meeting saved as a WAV on the phone; speaker names
+  correctable from the transcript during the meeting.
+- **Milestone 3:** vault with playback, search and file export; whole-recording re-transcription
+  after the meeting; more transcription and AI providers.
 
 ## Build
 

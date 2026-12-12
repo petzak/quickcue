@@ -1,6 +1,5 @@
 package app.quickcue.ai
 
-import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
@@ -10,18 +9,11 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
 import kotlinx.serialization.json.putJsonObject
-import okhttp3.Call
-import okhttp3.Callback
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
-import okhttp3.Response
-import java.io.IOException
-import java.io.InterruptedIOException
 import java.util.concurrent.TimeUnit
-import kotlin.coroutines.resume
-import kotlinx.coroutines.CancellableContinuation
 
 /**
  * Anthropic Messages API over plain HTTPS. The key is fetched per call and is never logged.
@@ -59,8 +51,9 @@ class ClaudeClient(
             .header("anthropic-version", API_VERSION)
             .get()
             .build()
-        val (code, text, _) = execute(request)
-        if (code !in 200..299) throw errorFor(code, text, null, model)
+        val reply = http.execute(request)
+        val text = reply.body
+        if (reply.code !in 200..299) throw errorFor(reply.code, text, null, model)
         val name = runCatching {
             Strategist.json.parseToJsonElement(text).jsonObject["display_name"]?.jsonPrimitive?.contentOrNull
         }.getOrNull()
@@ -106,8 +99,9 @@ class ClaudeClient(
             .header("anthropic-version", API_VERSION)
             .post(body.toString().toRequestBody(JSON_TYPE))
         if (supportsFallbacks(model)) builder.header("anthropic-beta", FALLBACK_BETA)
-        val (code, text, retryAfter) = execute(builder.build())
-        if (code !in 200..299) throw errorFor(code, text, retryAfter, model)
+        val reply = http.execute(builder.build())
+        val text = reply.body
+        if (reply.code !in 200..299) throw errorFor(reply.code, text, reply.retryAfter, model)
 
         val root = try {
             Strategist.json.parseToJsonElement(text).jsonObject
@@ -139,29 +133,6 @@ class ClaudeClient(
             else -> AiError.Api(code, detail.ifEmpty { "The AI service returned error $code." })
         }
     }
-
-    private suspend fun execute(request: Request): Triple<Int, String, String?> =
-        suspendCancellableCoroutine { cont: CancellableContinuation<Result<Triple<Int, String, String?>>> ->
-            val call = http.newCall(request)
-            cont.invokeOnCancellation { call.cancel() }
-            call.enqueue(object : Callback {
-                override fun onFailure(call: Call, e: IOException) {
-                    val err = if (e is InterruptedIOException) AiError.Timeout() else AiError.Offline()
-                    if (cont.isActive) cont.resume(Result.failure(err))
-                }
-
-                override fun onResponse(call: Call, response: Response) {
-                    val result = try {
-                        response.use {
-                            Result.success(Triple(it.code, it.body?.string().orEmpty(), it.header("retry-after")))
-                        }
-                    } catch (e: IOException) {
-                        Result.failure(if (e is InterruptedIOException) AiError.Timeout() else AiError.Offline())
-                    }
-                    if (cont.isActive) cont.resume(result)
-                }
-            })
-        }.getOrThrow()
 
     companion object {
         const val API_VERSION = "2026-10-21"

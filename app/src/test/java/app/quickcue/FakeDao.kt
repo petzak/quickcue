@@ -59,6 +59,9 @@ class FakeDao : QuickCueDao {
     override suspend fun insertSegment(segment: TranscriptSegment): Long {
         val id = nextId++; segments += segment.copy(id = id); return id
     }
+    override suspend fun updateSegmentText(id: Long, text: String) {
+        segments.replaceAll { if (it.id == id) it.copy(text = text) else it }
+    }
     override suspend fun markSynced(ids: List<Long>) {
         segments.replaceAll { if (it.id in ids) it.copy(isSynced = true) else it }
     }

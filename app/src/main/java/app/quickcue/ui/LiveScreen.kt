@@ -1,6 +1,15 @@
 package app.quickcue.ui
 
+import android.Manifest
 import android.content.Context
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.ui.text.style.TextOverflow
+import app.quickcue.audio.ListenProblem
+import app.quickcue.audio.ListenState
+import app.quickcue.data.CaptureMode
 import android.net.ConnectivityManager
 import android.net.Network
 import androidx.activity.compose.BackHandler
@@ -15,6 +24,14 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import app.quickcue.MeetingEngine
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.draw.clip
+import androidx.compose.foundation.layout.wrapContentHeight
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.FilterChip
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -131,6 +148,9 @@ fun LiveScreen(
     val transcript by remember(sessionId) { dao.transcript(sessionId) }.collectAsStateWithLifecycle(emptyList())
     val qa by remember(sessionId) { dao.qa(sessionId) }.collectAsStateWithLifecycle(emptyList())
     val state by engine.state.collectAsStateWithLifecycle()
+    val listenAll by app.listener.state.collectAsStateWithLifecycle()
+    // The listener is shared by the whole app; only trust its state when it is about this meeting.
+    val listen = if (listenAll.sessionId == sessionId) listenAll else ListenState()
 
     var showTranscript by rememberSaveable { mutableStateOf(false) }
     var showQa by rememberSaveable { mutableStateOf(false) }
@@ -166,6 +186,11 @@ fun LiveScreen(
 
     BackHandler { showFinish = true }
 
+    val askMic = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        val mode = session?.captureMode
+        if (granted && mode != null) app.scope.launch { app.listener.start(sessionId, mode) }
+    }
+
     var elapsed by remember { mutableStateOf("00:00") }
     LaunchedEffect(session) {
         while (session != null && session !== LOADING) {
@@ -181,6 +206,17 @@ fun LiveScreen(
             LiveTopBar(
                 elapsed = elapsed,
                 syncing = state.syncing,
+                pill = micPill(session?.captureMode ?: CaptureMode.NOTES, listen),
+                onMic = {
+                    val mode = session?.captureMode ?: CaptureMode.NOTES
+                    when {
+                        mode == CaptureMode.NOTES -> {}
+                        listen.active -> app.scope.launch { app.listener.stop() }
+                        app.listener.hasMicPermission() -> app.scope.launch { app.listener.start(sessionId, mode) }
+                        else -> askMic.launch(Manifest.permission.RECORD_AUDIO)
+                    }
+                },
+                level = if (listen.active) listen.level else 0f,
                 xl = settings.xlText,
                 onToggleXl = { app.scope.launch { app.prefs.setXlText(!settings.xlText) } },
                 onTranscript = { showTranscript = true },
@@ -205,14 +241,25 @@ fun LiveScreen(
         },
     ) { pad ->
         Column(Modifier.padding(pad).fillMaxSize()) {
+            listen.problem?.let { ProblemRow(it, onSettings) }
             state.banner?.let {
                 BannerRow(it, onSettings = onSettings, onRetry = { engine.refresh(sessionId) }, onDismiss = engine::clearBanner)
+            }
+            if (listen.caption.isNotBlank()) {
+                Text(
+                    listen.caption,
+                    style = text.small,
+                    color = LocalSignals.current.muted,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp),
+                )
             }
             val asks = signals.filter { it.type == SignalType.ASK_NEXT && !it.isDismissed }
             val alerts = signals.filter { it.type == SignalType.WATCH_OUT && !it.isDismissed }
             val askCard: @Composable () -> Unit = {
                 AskCard(
-                    asks = asks, text = text, syncing = state.syncing, hasTranscript = transcript.isNotEmpty(),
+                    asks = asks, text = text, syncing = state.syncing, hasTranscript = transcript.isNotEmpty(), listening = listen.active,
                     onAsked = { app.scope.launch { dao.dismissSignal(it.id) } },
                     onRefresh = { engine.refresh(sessionId) },
                 )
@@ -249,6 +296,8 @@ fun LiveScreen(
         TranscriptSheet(
             transcript = transcript,
             onAdd = { app.scope.launch { engine.addNote(sessionId, it) } },
+            onRename = { from, to -> app.scope.launch { engine.renameSpeaker(sessionId, from, to) } },
+            onRelabel = { id, to -> app.scope.launch { engine.relabelLine(id, sessionId, to) } },
             onDismiss = { showTranscript = false },
         )
     }
@@ -272,7 +321,7 @@ fun LiveScreen(
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.dp)
                     Spacer(Modifier.width(16.dp))
-                    Text("One last check of your ledger. This takes a few seconds.")
+                    Text("Transcribing the last words and checking your ledger. This can take up to a minute.")
                 }
             },
         )
@@ -286,7 +335,11 @@ fun LiveScreen(
                     showFinish = false
                     finishing = true
                     // Runs on the app's scope; the screen moves on when the meeting is marked done.
-                    app.scope.launch { engine.finish(sessionId) }
+                    app.scope.launch {
+                        // Close the mic first so the last words are transcribed before the final check.
+                        if (listenAll.sessionId == sessionId) app.listener.stop()
+                        engine.finish(sessionId)
+                    }
                 }) { Text("Finish") }
             },
             dismissButton = {
@@ -304,31 +357,80 @@ private val LOADING = app.quickcue.data.MeetingSession(
     id = -1, title = "", vibe = "", briefMarkdown = "", providerUsed = "", captureMode = "", startedAt = 0,
 )
 
+private data class MicPill(val label: String, val color: @Composable () -> Color, val tappable: Boolean)
+
+private fun micPill(mode: String, listen: ListenState): MicPill = when {
+    mode == CaptureMode.NOTES || mode.isEmpty() -> MicPill("NOTES", { LocalSignals.current.muted }, false)
+    !listen.active -> MicPill("MIC OFF", { LocalSignals.current.muted }, true)
+    mode == CaptureMode.CHUNK ->
+        MicPill(if (listen.backlog > 1) "REC +${listen.backlog}" else "REC", { LocalSignals.current.watch }, true)
+    else -> MicPill("LIVE", { LocalSignals.current.truth }, true)
+}
+
 @Composable
 private fun LiveTopBar(
     elapsed: String,
     syncing: Boolean,
+    pill: MicPill,
+    onMic: () -> Unit,
+    level: Float,
     xl: Boolean,
     onToggleXl: () -> Unit,
     onTranscript: () -> Unit,
     onFinish: () -> Unit,
 ) {
-    Row(
-        Modifier.fillMaxWidth().statusBarsPadding().padding(start = 16.dp, end = 8.dp, top = 4.dp, bottom = 4.dp),
-        verticalAlignment = Alignment.CenterVertically,
+    Column(Modifier.fillMaxWidth().statusBarsPadding()) {
+        Row(
+            Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp, top = 4.dp, bottom = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(elapsed, style = MonoLabel.copy(fontSize = 16.sp), color = MaterialTheme.colorScheme.onBackground)
+            Spacer(Modifier.width(8.dp))
+            Box(Modifier.size(18.dp), contentAlignment = Alignment.Center) {
+                if (syncing) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = LocalSignals.current.ask)
+                else Box(Modifier.size(8.dp).background(LocalSignals.current.truth, CircleShape))
+            }
+            // The pill doubles as the mic switch: tap to pause listening, tap again to resume.
+            Box(
+                Modifier
+                    .heightIn(min = 48.dp)
+                    .then(if (pill.tappable) Modifier.clickable(onClickLabel = "Pause or resume listening", onClick = onMic) else Modifier)
+                    .padding(horizontal = 6.dp),
+                contentAlignment = Alignment.Center,
+            ) { Pill(pill.label, pill.color()) }
+            Spacer(Modifier.weight(1f))
+            TextButton(onClick = onToggleXl, contentPadding = PaddingValues(horizontal = 8.dp)) {
+                Text("XL", style = MonoLabel.copy(fontSize = 14.sp), color = if (xl) LocalSignals.current.ask else MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            TextButton(onClick = onTranscript, contentPadding = PaddingValues(horizontal = 8.dp)) { Text("Transcript") }
+            FilledTonalButton(onClick = onFinish, contentPadding = PaddingValues(horizontal = 16.dp)) { Text("Finish") }
+        }
+        // Audio level: a thin bar that breathes with the room, so a glance confirms the mic is hearing.
+        val shown by animateFloatAsState(level, spring(stiffness = Spring.StiffnessLow), label = "level")
+        Box(Modifier.fillMaxWidth().height(3.dp)) {
+            Box(
+                Modifier
+                    .fillMaxWidth(shown.coerceIn(0f, 1f))
+                    .height(3.dp)
+                    .align(Alignment.Center)
+                    .background(pill.color().copy(alpha = 0.7f), CircleShape)
+            )
+        }
+    }
+}
+
+@Composable
+private fun ProblemRow(problem: ListenProblem, onSettings: () -> Unit) {
+    Surface(
+        color = MaterialTheme.colorScheme.errorContainer,
+        contentColor = MaterialTheme.colorScheme.onErrorContainer,
+        shape = CardShape,
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
     ) {
-        Text(elapsed, style = MonoLabel.copy(fontSize = 16.sp), color = MaterialTheme.colorScheme.onBackground)
-        Spacer(Modifier.width(10.dp))
-        Box(Modifier.size(18.dp), contentAlignment = Alignment.Center) {
-            if (syncing) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = LocalSignals.current.ask)
-            else Box(Modifier.size(8.dp).background(LocalSignals.current.truth, CircleShape))
+        Row(Modifier.padding(start = 16.dp, end = 4.dp, top = 4.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text(problem.message, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f).padding(vertical = 8.dp))
+            if (problem.fixInSettings) TextButton(onClick = onSettings) { Text("Settings") }
         }
-        Spacer(Modifier.weight(1f))
-        TextButton(onClick = onToggleXl) {
-            Text("XL", style = MonoLabel.copy(fontSize = 14.sp), color = if (xl) LocalSignals.current.ask else MaterialTheme.colorScheme.onSurfaceVariant)
-        }
-        TextButton(onClick = onTranscript) { Text("Transcript") }
-        FilledTonalButton(onClick = onFinish) { Text("Finish") }
     }
 }
 
@@ -380,6 +482,7 @@ private fun AskCard(
     text: CueText,
     syncing: Boolean,
     hasTranscript: Boolean,
+    listening: Boolean,
     onAsked: (SignalItem) -> Unit,
     onRefresh: () -> Unit,
 ) {
@@ -394,6 +497,7 @@ private fun AskCard(
         if (asks.isEmpty()) {
             Text(
                 when {
+                    !hasTranscript && listening -> "Listening. Your first questions appear after the first stretch of conversation."
                     !hasTranscript -> "Open Transcript and add a note about what's being said. Your first questions appear a few seconds later."
                     syncing -> "Thinking…"
                     else -> "Nothing queued. Tap refresh for a fresh question."
@@ -556,15 +660,35 @@ private fun AskBar(busy: Boolean, hasHistory: Boolean, onOpenHistory: () -> Unit
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun TranscriptSheet(transcript: List<TranscriptSegment>, onAdd: (String) -> Unit, onDismiss: () -> Unit) {
+private fun TranscriptSheet(
+    transcript: List<TranscriptSegment>,
+    onAdd: (String) -> Unit,
+    onRename: (from: String, to: String) -> Unit,
+    onRelabel: (segmentId: Long, to: String) -> Unit,
+    onDismiss: () -> Unit,
+) {
     var note by rememberSaveable { mutableStateOf("") }
+    var editing by remember { mutableStateOf<TranscriptSegment?>(null) }
+    val speakers = remember(transcript) { transcript.mapNotNull { MeetingEngine.splitSpeaker(it)?.first }.distinct() }
     val listState = rememberLazyListState()
     val fmt = remember { SimpleDateFormat("h:mm:ss a", Locale.getDefault()) }
     LaunchedEffect(transcript.size) {
         if (transcript.isNotEmpty()) listState.animateScrollToItem(transcript.lastIndex)
     }
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
-        Column(Modifier.padding(horizontal = 20.dp).padding(bottom = 16.dp)) {
+        val editingSeg = editing
+        val editingParts = editingSeg?.let { MeetingEngine.splitSpeaker(it) }
+        if (editingSeg != null && editingParts != null) {
+            // Shown in place of the list rather than as a dialog on top of the sheet.
+            SpeakerEditor(
+                current = editingParts.first,
+                words = editingParts.second,
+                speakers = speakers,
+                onRenameAll = { onRename(editingParts.first, it); editing = null },
+                onThisLine = { onRelabel(editingSeg.id, it); editing = null },
+                onCancel = { editing = null },
+            )
+        } else Column(Modifier.padding(horizontal = 20.dp).padding(bottom = 16.dp)) {
             Text("Transcript", style = MaterialTheme.typography.titleLarge)
             Spacer(Modifier.height(8.dp))
             if (transcript.isEmpty()) {
@@ -582,7 +706,26 @@ private fun TranscriptSheet(transcript: List<TranscriptSegment>, onAdd: (String)
                                 style = MonoLabel,
                                 color = LocalSignals.current.muted,
                             )
-                            Text(seg.text, style = MaterialTheme.typography.bodyMedium)
+                            val spoken = MeetingEngine.splitSpeaker(seg)
+                            when {
+                                spoken != null -> {
+                                    Text(
+                                        spoken.first,
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = LocalSignals.current.ask,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(6.dp))
+                                            .clickable(onClickLabel = "Change speaker") { editing = seg }
+                                            .heightIn(min = 32.dp)
+                                            .padding(end = 12.dp)
+                                            .wrapContentHeight(),
+                                    )
+                                    Text(spoken.second, style = MaterialTheme.typography.bodyMedium)
+                                }
+                                seg.source == MeetingEngine.SOURCE_CORRECTION ->
+                                    Text(seg.text.trim('[', ']'), style = MaterialTheme.typography.bodySmall, color = LocalSignals.current.muted)
+                                else -> Text(seg.text, style = MaterialTheme.typography.bodyMedium)
+                            }
                         }
                     }
                 }
@@ -603,6 +746,58 @@ private fun TranscriptSheet(transcript: List<TranscriptSegment>, onAdd: (String)
                 modifier = Modifier.fillMaxWidth().height(52.dp),
             ) { Text("Add note") }
         }
+    }
+}
+
+/** Lets you fix who said a line: for the whole meeting, or for this one line. */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun SpeakerEditor(
+    current: String,
+    words: String,
+    speakers: List<String>,
+    onRenameAll: (String) -> Unit,
+    onThisLine: (String) -> Unit,
+    onCancel: () -> Unit,
+) {
+    var name by rememberSaveable(current) { mutableStateOf(current) }
+    val clean = MeetingEngine.cleanSpeaker(name)
+    val changed = clean.isNotEmpty() && clean != current
+    val choices = (speakers + "Me").distinct().filter { it != current }
+    Column(Modifier.padding(horizontal = 20.dp).padding(bottom = 16.dp)) {
+        Text("Who said this?", style = MaterialTheme.typography.titleLarge)
+        Spacer(Modifier.height(8.dp))
+        Text(
+            "\u201C$words\u201D",
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 3,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Spacer(Modifier.height(12.dp))
+        OutlinedTextField(
+            value = name,
+            onValueChange = { name = it.take(MeetingEngine.MAX_SPEAKER_CHARS) },
+            label = { Text("Speaker name") },
+            singleLine = true,
+            keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Words),
+            modifier = Modifier.fillMaxWidth(),
+        )
+        if (choices.isNotEmpty()) {
+            Spacer(Modifier.height(8.dp))
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                choices.forEach { FilterChip(selected = clean == it, onClick = { name = it }, label = { Text(it) }) }
+            }
+        }
+        Spacer(Modifier.height(12.dp))
+        Button(enabled = changed, onClick = { onRenameAll(clean) }, modifier = Modifier.fillMaxWidth().height(52.dp)) {
+            Text("Rename \"$current\" everywhere", maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        Spacer(Modifier.height(8.dp))
+        OutlinedButton(enabled = changed, onClick = { onThisLine(clean) }, modifier = Modifier.fillMaxWidth().height(52.dp)) {
+            Text("Just this line")
+        }
+        TextButton(onClick = onCancel, modifier = Modifier.fillMaxWidth()) { Text("Cancel") }
     }
 }
 

@@ -41,6 +41,7 @@ import app.quickcue.data.LiveTruthItem
 import app.quickcue.data.SignalType
 import app.quickcue.data.Vibe
 import kotlinx.coroutines.launch
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -94,6 +95,14 @@ fun SummaryScreen(app: QuickCueApp, sessionId: Long, onBack: () -> Unit) {
                         style = MonoLabel,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
+                    val audio = remember(s.audioFilePath) { s.audioFilePath?.let(::File)?.takeIf { it.exists() } }
+                    if (audio != null) {
+                        Text(
+                            "Recording saved on this phone · ${audio.length() / (1024 * 1024)} MB",
+                            style = MonoLabel,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                 }
 
                 if (ledger.isEmpty()) {

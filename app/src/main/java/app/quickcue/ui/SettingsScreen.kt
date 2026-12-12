@@ -2,6 +2,7 @@ package app.quickcue.ui
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
@@ -13,6 +14,7 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
@@ -51,25 +53,16 @@ private sealed interface TestState {
     data class Failed(val reason: String) : TestState
 }
 
-private val MODEL_CHOICES = listOf(
+private val CLAUDE_MODELS = listOf(
     "claude-opus-5-5" to "Opus 5.5 · smartest",
     "claude-sonnet-5-5" to "Sonnet 5.5 · balanced",
     "claude-haiku-5-5" to "Haiku 5.5 · fastest, cheapest",
 )
+private val GEMINI_MODELS = listOf("gemini-3.8-flash" to "3.8 Flash")
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SettingsScreen(app: QuickCueApp, settings: Settings, onBack: () -> Unit) {
-    val scope = rememberCoroutineScope()
-    var keyInput by rememberSaveable { mutableStateOf("") }
-    var modelInput by rememberSaveable(settings.claudeModel) { mutableStateOf(settings.claudeModel) }
-    var test by remember { mutableStateOf<TestState>(TestState.Idle) }
-
-    // A model typed by hand is saved as it is typed, so Test always checks what is on screen.
-    LaunchedEffect(modelInput) {
-        if (modelInput.isNotBlank() && modelInput.trim() != settings.claudeModel) app.prefs.setClaudeModel(modelInput)
-    }
-
     Scaffold(topBar = { BackTopBar("Settings", onBack) }) { pad ->
         Column(
             Modifier
@@ -78,134 +71,217 @@ fun SettingsScreen(app: QuickCueApp, settings: Settings, onBack: () -> Unit) {
                 .fillMaxSize()
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 16.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            SectionCard(Modifier.fillMaxWidth()) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("Claude", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
-                    if (settings.hasClaudeKey) Pill("KEY SAVED", LocalSignals.current.truth)
-                    else Pill("NO KEY", LocalSignals.current.watch)
+            Column(Modifier.widthIn(max = 640.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                ProviderCard(
+                    name = "Claude",
+                    role = "Writes your live cues and answers private questions.",
+                    keyHelp = "Get a key at console.anthropic.com under API keys.",
+                    keyHint = "sk-ant-…",
+                    hasKey = settings.hasClaudeKey,
+                    model = settings.claudeModel,
+                    models = CLAUDE_MODELS,
+                    onSaveKey = { app.scope.launch { app.prefs.setClaudeKey(it) } },
+                    onModel = { app.prefs.setClaudeModel(it) },
+                    onTest = { app.claude.test(it) },
+                )
+
+                ProviderCard(
+                    name = "Gemini",
+                    role = "Turns desk audio into a transcript with speaker labels.",
+                    keyHelp = "Get a key at aistudio.google.com under Get API key.",
+                    keyHint = "AIza…",
+                    hasKey = settings.hasGeminiKey,
+                    model = settings.geminiModel,
+                    models = GEMINI_MODELS,
+                    onSaveKey = { app.scope.launch { app.prefs.setGeminiKey(it) } },
+                    onModel = { app.prefs.setGeminiModel(it) },
+                    onTest = { app.gemini.test() },
+                ) {
+                    Spacer(Modifier.height(16.dp))
+                    Text("Thinking", style = MaterialTheme.typography.titleSmall)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf("low" to "Low", "medium" to "Medium", "high" to "High").forEach { (level, label) ->
+                            FilterChip(
+                                selected = settings.geminiThinking == level,
+                                onClick = { app.scope.launch { app.prefs.setGeminiThinking(level) } },
+                                label = { Text(label) },
+                            )
+                        }
+                    }
+                    Text(
+                        "Higher thinking can label speakers more carefully but each piece of audio takes longer to come back.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
-                Spacer(Modifier.height(4.dp))
+
+                SectionCard(Modifier.fillMaxWidth()) {
+                    Text("Desk audio", style = MaterialTheme.typography.titleMedium)
+                    Spacer(Modifier.height(8.dp))
+                    Text("Send audio about every", style = MaterialTheme.typography.titleSmall)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf(20, 25, 30).forEach { secs ->
+                            FilterChip(
+                                selected = settings.chunkSeconds == secs,
+                                onClick = { app.scope.launch { app.prefs.setChunkSeconds(secs) } },
+                                label = { Text("$secs s") },
+                            )
+                        }
+                    }
+                    Text(
+                        "Each piece ends at a natural pause near this length. Shorter means fresher cues and more requests. Silent stretches are never sent.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+
+                SectionCard(Modifier.fillMaxWidth()) {
+                    Text("Display", style = MaterialTheme.typography.titleMedium)
+                    Spacer(Modifier.height(8.dp))
+                    Text("Theme", style = MaterialTheme.typography.titleSmall)
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf("SYSTEM" to "Follow phone", "DARK" to "Dark", "LIGHT" to "Light").forEach { (mode, label) ->
+                            FilterChip(
+                                selected = settings.themeMode == mode,
+                                onClick = { app.scope.launch { app.prefs.setThemeMode(mode) } },
+                                label = { Text(label) },
+                            )
+                        }
+                    }
+                    SwitchRow("XL distance text", "Bigger card text for reading from two feet away.", settings.xlText) {
+                        app.scope.launch { app.prefs.setXlText(it) }
+                    }
+                    SwitchRow("Keep screen on", "The screen stays awake during a meeting.", settings.keepScreenOn) {
+                        app.scope.launch { app.prefs.setKeepScreenOn(it) }
+                    }
+                }
+
                 Text(
-                    "Your key is encrypted on this phone and only ever sent to Anthropic. Get one at console.anthropic.com under API keys.",
+                    "QuickCue ${app.packageManager.getPackageInfo(app.packageName, 0).versionName} · Keys are encrypted on this phone. Recordings and notes stay on this phone and are never backed up to the cloud. Audio and text are sent only to the AI services above, to do their job.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 8.dp),
                 )
-                Spacer(Modifier.height(12.dp))
-                OutlinedTextField(
-                    value = keyInput,
-                    onValueChange = { keyInput = it },
-                    label = { Text(if (settings.hasClaudeKey) "Replace API key" else "API key") },
-                    placeholder = { Text("sk-ant-…") },
-                    singleLine = true,
-                    visualTransformation = PasswordVisualTransformation(),
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false),
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                Spacer(Modifier.height(8.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(
-                        enabled = keyInput.isNotBlank(),
-                        onClick = {
-                            val k = keyInput
-                            keyInput = ""
-                            test = TestState.Idle
-                            app.scope.launch { app.prefs.setClaudeKey(k) }
-                        },
-                    ) { Text("Save key") }
-                    if (settings.hasClaudeKey) {
-                        TextButton(onClick = {
-                            test = TestState.Idle
-                            app.scope.launch { app.prefs.setClaudeKey("") }
-                        }) { Text("Remove") }
-                    }
-                }
+            }
+        }
+    }
+}
 
-                Spacer(Modifier.height(20.dp))
-                Text("Model", style = MaterialTheme.typography.titleSmall)
-                Spacer(Modifier.height(4.dp))
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    MODEL_CHOICES.forEach { (id, label) ->
-                        FilterChip(
-                            selected = modelInput.trim() == id,
-                            onClick = { modelInput = id; test = TestState.Idle },
-                            label = { Text(label) },
-                        )
-                    }
-                }
-                Spacer(Modifier.height(4.dp))
-                OutlinedTextField(
-                    value = modelInput,
-                    onValueChange = { modelInput = it; test = TestState.Idle },
-                    label = { Text("Model ID") },
-                    singleLine = true,
-                    keyboardOptions = KeyboardOptions(autoCorrectEnabled = false),
-                    modifier = Modifier.fillMaxWidth(),
-                )
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ProviderCard(
+    name: String,
+    role: String,
+    keyHelp: String,
+    keyHint: String,
+    hasKey: Boolean,
+    model: String,
+    models: List<Pair<String, String>>,
+    onSaveKey: (String) -> Unit,
+    onModel: suspend (String) -> Unit,
+    onTest: suspend (String) -> String,
+    extra: @Composable ColumnScope.() -> Unit = {},
+) {
+    val scope = rememberCoroutineScope()
+    var keyInput by rememberSaveable { mutableStateOf("") }
+    var modelInput by rememberSaveable(model) { mutableStateOf(model) }
+    var test by remember { mutableStateOf<TestState>(TestState.Idle) }
 
-                Spacer(Modifier.height(12.dp))
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    OutlinedButton(
-                        enabled = settings.hasClaudeKey && test != TestState.Running && modelInput.isNotBlank(),
-                        onClick = {
-                            test = TestState.Running
-                            scope.launch {
-                                test = try {
-                                    TestState.Ok(app.claude.test(modelInput.trim()))
-                                } catch (e: AiError) {
-                                    TestState.Failed(e.message ?: "Something went wrong.")
-                                }
-                            }
-                        },
-                    ) { Text("Test connection") }
-                    Spacer(Modifier.width(12.dp))
-                    when (val t = test) {
-                        TestState.Idle -> {}
-                        TestState.Running -> CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
-                        is TestState.Ok -> Pill("CONNECTED · ${t.label}", LocalSignals.current.truth)
-                        is TestState.Failed -> Text(
-                            t.reason,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.error,
-                        )
+    // A model typed by hand is saved as it is typed, so Test always checks what is on screen.
+    LaunchedEffect(modelInput) {
+        if (modelInput.isNotBlank() && modelInput.trim() != model) onModel(modelInput)
+    }
+
+    SectionCard(Modifier.fillMaxWidth()) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(name, style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+            if (hasKey) Pill("KEY SAVED", LocalSignals.current.truth) else Pill("NO KEY", LocalSignals.current.watch)
+        }
+        Spacer(Modifier.height(4.dp))
+        Text(
+            "$role $keyHelp",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Spacer(Modifier.height(12.dp))
+        OutlinedTextField(
+            value = keyInput,
+            onValueChange = { keyInput = it },
+            label = { Text(if (hasKey) "Replace $name API key" else "$name API key") },
+            placeholder = { Text(keyHint) },
+            singleLine = true,
+            visualTransformation = PasswordVisualTransformation(),
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false),
+            modifier = Modifier.fillMaxWidth(),
+        )
+        Spacer(Modifier.height(8.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(
+                enabled = keyInput.isNotBlank(),
+                onClick = {
+                    val k = keyInput
+                    keyInput = ""
+                    test = TestState.Idle
+                    onSaveKey(k)
+                },
+            ) { Text("Save key") }
+            if (hasKey) {
+                TextButton(onClick = { test = TestState.Idle; onSaveKey("") }) { Text("Remove") }
+            }
+        }
+
+        Spacer(Modifier.height(20.dp))
+        Text("Model", style = MaterialTheme.typography.titleSmall)
+        Spacer(Modifier.height(4.dp))
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            models.forEach { (id, label) ->
+                FilterChip(
+                    selected = modelInput.trim() == id,
+                    onClick = { modelInput = id; test = TestState.Idle },
+                    label = { Text(label) },
+                )
+            }
+        }
+        Spacer(Modifier.height(4.dp))
+        OutlinedTextField(
+            value = modelInput,
+            onValueChange = { modelInput = it; test = TestState.Idle },
+            label = { Text("$name model ID") },
+            singleLine = true,
+            keyboardOptions = KeyboardOptions(autoCorrectEnabled = false),
+            modifier = Modifier.fillMaxWidth(),
+        )
+        extra()
+
+        Spacer(Modifier.height(12.dp))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            OutlinedButton(
+                enabled = hasKey && test != TestState.Running && modelInput.isNotBlank(),
+                onClick = {
+                    test = TestState.Running
+                    scope.launch {
+                        test = try {
+                            onModel(modelInput)
+                            TestState.Ok(onTest(modelInput.trim()))
+                        } catch (e: AiError) {
+                            TestState.Failed(e.message ?: "Something went wrong.")
+                        }
                     }
-                }
-                Spacer(Modifier.height(8.dp))
-                Text(
-                    "Gemini and OpenAI arrive in a later build.",
+                },
+            ) { Text("Test $name") }
+            Spacer(Modifier.width(12.dp))
+            when (val t = test) {
+                TestState.Idle -> {}
+                TestState.Running -> CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+                is TestState.Ok -> Pill("CONNECTED · ${t.label}", LocalSignals.current.truth)
+                is TestState.Failed -> Text(
+                    t.reason,
                     style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    color = MaterialTheme.colorScheme.error,
                 )
             }
-
-            SectionCard(Modifier.fillMaxWidth()) {
-                Text("Display", style = MaterialTheme.typography.titleMedium)
-                Spacer(Modifier.height(8.dp))
-                Text("Theme", style = MaterialTheme.typography.titleSmall)
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    listOf("SYSTEM" to "Follow phone", "DARK" to "Dark", "LIGHT" to "Light").forEach { (mode, label) ->
-                        FilterChip(
-                            selected = settings.themeMode == mode,
-                            onClick = { app.scope.launch { app.prefs.setThemeMode(mode) } },
-                            label = { Text(label) },
-                        )
-                    }
-                }
-                SwitchRow("XL distance text", "Bigger card text for reading from two feet away.", settings.xlText) {
-                    app.scope.launch { app.prefs.setXlText(it) }
-                }
-                SwitchRow("Keep screen on", "The screen stays awake during a meeting.", settings.keepScreenOn) {
-                    app.scope.launch { app.prefs.setKeepScreenOn(it) }
-                }
-            }
-
-            Text(
-                "QuickCue ${app.packageManager.getPackageInfo(app.packageName, 0).versionName} · Everything stays on this phone. Nothing is backed up to the cloud.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(horizontal = 4.dp, vertical = 8.dp),
-            )
         }
     }
 }
