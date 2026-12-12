@@ -108,12 +108,12 @@ class ScreensSmokeTest {
     @Config(qualifiers = "w412dp-h915dp-night-xxhdpi")
     fun speakerNamesCanBeCorrectedLive() {
         val id = runBlocking {
-            val id = app.engine.startSession(Vibe.PROJECT_DELIVERY, "", CaptureMode.CHUNK)
+            val id = app.engine.startSession(Vibe.PROJECT_DELIVERY, "Attendees: Dana, Sam (legal)", CaptureMode.CHUNK)
             listOf(
                 "Speaker 1: Legal still hasn't signed off on the new terms.",
                 "Me: What has to be true for sign-off this week?",
                 "Speaker 2: I can chase them today.",
-                "Speaker 1: Then March 17 holds.",
+                "Speaker 1: Then [[March 17]] holds.",
             ).forEach {
                 app.db.dao().insertSegment(TranscriptSegment(sessionId = id, text = it, source = MeetingEngine.SOURCE_AUDIO, createdAt = 1, isSynced = true))
             }
@@ -123,12 +123,13 @@ class ScreensSmokeTest {
         rule.onNodeWithText("MEETING IN PROGRESS").performScrollTo().performClick()
         waitFor("MIC OFF")
         rule.onNodeWithText("Transcript").performClick()
-        waitFor("Then March 17 holds.")
+        waitFor("1 LINE TO CONFIRM")
         shot("11-transcript-speakers")
 
         rule.onAllNodesWithText("Speaker 1")[0].performClick()
         waitFor("Who said this?")
-        rule.onNode(hasSetTextAction() and androidx.compose.ui.test.hasText("Speaker 1")).performTextReplacement("Dana")
+        rule.onNodeWithText("Sam").assertExists()                      // attendee from the brief
+        rule.onNodeWithText("Dana").performClick()                     // one tap instead of typing
         shot("12-speaker-dialog")
         rule.onNodeWithText("Rename \"Speaker 1\" everywhere").performClick()
         rule.waitUntil(5000) { rule.onAllNodesWithText("Dana").fetchSemanticsNodes().size == 2 }
@@ -142,12 +143,22 @@ class ScreensSmokeTest {
         rule.waitUntil(5000) { rule.onAllNodesWithText("Speaker 2").fetchSemanticsNodes().isEmpty() }
         shot("13-transcript-corrected")
 
+        // The flagged line: open it, fix the words, and the flag is gone.
+        rule.onNodeWithText("Then March 17 holds.").performClick()
+        waitFor("Did I hear this right?")
+        rule.onNodeWithText("Yes, that's right").assertExists()
+        shot("14-confirm-unclear-words")
+        rule.onNode(hasSetTextAction() and androidx.compose.ui.test.hasText("Then March 17 holds.")).performTextReplacement("Then March 27 holds.")
+        rule.onNodeWithText("Save").performClick()
+        waitFor("Then March 27 holds.")
+        rule.onAllNodesWithText("LINE TO CONFIRM", substring = true).assertCountEquals(0)
+
         val lines = runBlocking { app.db.dao().transcriptOnce(id) }.map { it.text }
         assert(lines.take(4) == listOf(
             "Dana: Legal still hasn't signed off on the new terms.",
             "Me: What has to be true for sign-off this week?",
             "Me: I can chase them today.",
-            "Dana: Then March 17 holds.",
+            "Dana: Then March 27 holds.",
         )) { lines }
         assert(lines[4].contains("\"Speaker 1\" is Dana")) { lines }
     }

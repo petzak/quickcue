@@ -77,6 +77,25 @@ class GeminiClientTest {
     }
 
     @Test
+    fun unclearWordsAreMarkedAndHandledEverywhere() = runBlocking {
+        server.enqueue(reply("""{"segments":[{"speaker":"[[Dana]]","text":"Launch moves to [[March 17]], budget [[fifteen]] k."}]}"""))
+        val line = client.transcribe(request(context = false)).single().asLine()
+        assertEquals("Dana: Launch moves to [[March 17]], budget [[fifteen]] k.", line)
+        assertTrue(server.takeRequest().body.readUtf8().contains("double square brackets"))
+
+        assertTrue(app.quickcue.ai.Unclear.has(line))
+        assertEquals(listOf("March 17", "fifteen"), app.quickcue.ai.Unclear.words(line))
+        assertEquals("Dana: Launch moves to March 17, budget fifteen k.", app.quickcue.ai.Unclear.strip(line))
+        assertEquals("Dana: Launch moves to March 17 (?), budget fifteen (?) k.", app.quickcue.ai.Unclear.forExport(line))
+        assertEquals(
+            listOf("Dana: Launch moves to " to false, "March 17" to true, ", budget " to false, "fifteen" to true, " k." to false),
+            app.quickcue.ai.Unclear.runs(line),
+        )
+        // A half marker never leaks brackets into what is shown.
+        assertEquals(listOf("so [[ok" to false).map { "so ok" to false }, app.quickcue.ai.Unclear.runs("so [[ok"))
+    }
+
+    @Test
     fun firstPieceHasNoContextAudio() = runBlocking {
         server.enqueue(reply("""{"segments":[]}"""))
         assertTrue(client.transcribe(request(context = false)).isEmpty())

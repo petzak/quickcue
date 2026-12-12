@@ -21,6 +21,38 @@ class TranscribeRequest(
     val hints: String,
 )
 
+/**
+ * Words the transcriber was not sure it heard are wrapped in double square brackets, like
+ * `[[March 17]]`. The markers stay in the saved line until the user confirms or fixes it.
+ */
+object Unclear {
+    private val marked = Regex("\\[\\[(.+?)]]")
+
+    fun has(text: String) = marked.containsMatchIn(text)
+
+    /** The plain words, without markers (also drops any stray half marker). */
+    fun strip(text: String) = text.replace("[[", "").replace("]]", "")
+
+    /** The doubted words, in order. */
+    fun words(text: String): List<String> = marked.findAll(text).map { it.groupValues[1].trim() }.filter { it.isNotEmpty() }.toList()
+
+    /** The text cut into (words, isUnclear) runs, for highlighting. */
+    fun runs(text: String): List<Pair<String, Boolean>> {
+        val out = mutableListOf<Pair<String, Boolean>>()
+        var at = 0
+        for (m in marked.findAll(text)) {
+            if (m.range.first > at) out += text.substring(at, m.range.first) to false
+            out += m.groupValues[1] to true
+            at = m.range.last + 1
+        }
+        if (at < text.length) out += text.substring(at) to false
+        return out.map { strip(it.first) to it.second }.filter { it.first.isNotEmpty() }
+    }
+
+    /** For exported text files, where there is no highlight: `March 17 (?)`. */
+    fun forExport(text: String) = strip(marked.replace(text) { "${it.groupValues[1].trim()} (?)" })
+}
+
 interface Transcriber {
     suspend fun transcribe(request: TranscribeRequest): List<SpokenSegment>
 

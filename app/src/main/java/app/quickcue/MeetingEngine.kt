@@ -2,6 +2,7 @@ package app.quickcue
 
 import app.quickcue.ai.AiError
 import app.quickcue.ai.Strategist
+import app.quickcue.ai.Unclear
 import app.quickcue.ai.StrategistProvider
 import app.quickcue.ai.StrategyUpdate
 import app.quickcue.data.MeetingSession
@@ -116,10 +117,42 @@ class MeetingEngine(
                 text = "[Correction: the speaker shown as \"$old\" is $new. Use $new from now on, including in existing items.]",
             )
         )
+        scheduleSync(sessionId)
+    }
+
+    /** Syncs shortly after the latest change, so a burst of edits goes out as one request. */
+    private fun scheduleSync(sessionId: Long) {
         pending?.cancel()
+        // The timer is its own job, so a new change resets it without cancelling a request in flight.
         pending = scope.launch {
             delay(debounceMs)
             scope.launch { sync(sessionId, force = false) }
+        }
+    }
+
+    /**
+     * Saves the user's version of a line's words. Saving also confirms the line, so any
+     * unclear-word markers are removed. If the words changed after the AI already read the line,
+     * a correction note tells it what the line really said.
+     */
+    suspend fun editLine(segmentId: Long, sessionId: Long, words: String) {
+        val seg = dao.transcriptOnce(sessionId).find { it.id == segmentId } ?: return
+        if (seg.source == SOURCE_CORRECTION) return
+        val parts = splitSpeaker(seg)
+        val clean = Unclear.strip(words).let { if (parts != null) it.replace(Regex("\\s+"), " ") else it }.trim()
+        if (clean.isEmpty()) return
+        val before = Unclear.strip(parts?.second ?: seg.text).trim()
+        val line = if (parts != null) "${parts.first}: $clean" else clean
+        if (line == seg.text) return
+        dao.updateSegmentText(seg.id, line)
+        if (clean != before && seg.isSynced) {
+            dao.insertSegment(
+                TranscriptSegment(
+                    sessionId = sessionId, source = SOURCE_CORRECTION, createdAt = now(),
+                    text = "[Correction: an earlier line was misheard. It now reads: $line]",
+                )
+            )
+            scheduleSync(sessionId)
         }
     }
 
@@ -324,6 +357,30 @@ class MeetingEngine(
             val label = segment.text.substringBefore(": ", "")
             if (label.isBlank() || label.length > MAX_SPEAKER_CHARS) return null
             return label to segment.text.substring(label.length + 2)
+        }
+
+        private val attendeeHeader = Regex(
+            "^[\\s>#*\\-•]*(attendees|attending|participants|invitees|people|present|with|who(?:'|’)?s (?:attending|here|on the call|in the room))\\**\\s*[:\\-–]\\s*(.*)$",
+            RegexOption.IGNORE_CASE,
+        )
+        private val bullet = Regex("^\\s*[-*•]\\s+(.+)$")
+
+        /**
+         * Names from a line in the brief such as "Attendees: Dana (PM), Sam and Priya", or from a
+         * bulleted list under such a heading. Offered as one-tap choices when fixing a speaker.
+         */
+        fun attendeeNames(brief: String): List<String> {
+            val lines = brief.lines()
+            val raw = mutableListOf<String>()
+            lines.forEachIndexed { i, line ->
+                val rest = attendeeHeader.find(line)?.groupValues?.get(2)?.replace("*", "")?.trim() ?: return@forEachIndexed
+                if (rest.isNotEmpty()) raw += rest.split(Regex("[,;/&]|\\band\\b", RegexOption.IGNORE_CASE))
+                else lines.drop(i + 1).takeWhile { bullet.matches(it) }.forEach { raw += bullet.find(it)!!.groupValues[1] }
+            }
+            return raw.map { item ->
+                // "Dana Li (PM) - owns launch" becomes "Dana Li".
+                cleanSpeaker(item.replace(Regex("\\(.*?\\)|\\[.*?]"), "").split(Regex("\\s[-–—]\\s|:")).first().replace(Regex("[*_`]"), ""))
+            }.filter { it.isNotEmpty() && it.split(' ').size <= 4 && !it.equals("me", true) }.distinct().take(8)
         }
 
         /** A name is one short line with no colon, so it can never be confused with the words after it. */

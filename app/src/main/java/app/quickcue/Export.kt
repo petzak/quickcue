@@ -1,5 +1,6 @@
 package app.quickcue
 
+import app.quickcue.ai.Unclear
 import app.quickcue.data.LedgerCategory
 import app.quickcue.data.LiveTruthItem
 import app.quickcue.data.MeetingSession
@@ -78,7 +79,7 @@ object Export {
             appendLine()
             appendLine("## Transcript")
             appendLine()
-            transcript.forEach { appendLine(it.text); appendLine() }
+            transcript.forEach { appendLine(Unclear.forExport(it.text)); appendLine() }
         }
     }.trimEnd() + "\n"
 }

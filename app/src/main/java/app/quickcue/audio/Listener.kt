@@ -12,6 +12,7 @@ import app.quickcue.MeetingEngine
 import app.quickcue.ai.AiError
 import app.quickcue.ai.Strategist
 import app.quickcue.ai.TranscribeRequest
+import app.quickcue.ai.Unclear
 import app.quickcue.ai.Transcriber
 import app.quickcue.data.CaptureMode
 import app.quickcue.data.QuickCueDao
@@ -223,7 +224,7 @@ class Listener(
                                 contextAudioWav = contextAudio,
                                 // Read back from the database so speaker names you corrected are the ones sent.
                                 contextTranscript = dao.transcriptOnce(sessionId)
-                                    .filter { it.id in previousIds }.joinToString("\n") { it.text },
+                                    .filter { it.id in previousIds }.joinToString("\n") { Unclear.strip(it.text) },
                                 knownSpeakers = knownSpeakers(sessionId),
                                 hints = hints,
                             )

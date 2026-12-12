@@ -188,7 +188,7 @@ fun SummaryScreen(app: QuickCueApp, sessionId: Long, onBack: () -> Unit) {
                         if (showTranscript) {
                             transcript.forEach {
                                 Spacer(Modifier.height(8.dp))
-                                Text(it.text, style = MaterialTheme.typography.bodyMedium)
+                                Text(unclearHighlighted(it.text, LocalSignals.current.watch), style = MaterialTheme.typography.bodyMedium)
                             }
                         }
                     }

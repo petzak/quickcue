@@ -191,7 +191,7 @@ fun LaunchpadScreen(
                     OutlinedTextField(
                         value = brief,
                         onValueChange = { brief = it },
-                        placeholder = { Text("Optional. Paste the agenda, who's attending, what you want out of it.") },
+                        placeholder = { Text("Optional. Paste the agenda and what you want out of it. Add a line like \"Attendees: Dana, Sam\" to get their names as one-tap speaker labels.") },
                         modifier = Modifier.fillMaxWidth().heightIn(min = 120.dp, max = 260.dp),
                     )
 

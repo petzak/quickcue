@@ -21,7 +21,13 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
+import app.quickcue.ai.Unclear
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -103,4 +109,12 @@ fun Pill(text: String, color: Color, modifier: Modifier = Modifier) {
             .background(color.copy(alpha = 0.14f), RoundedCornerShape(50))
             .padding(horizontal = 10.dp, vertical = 4.dp),
     )
+}
+
+/** Transcript words with the ones the transcriber was unsure of highlighted. */
+fun unclearHighlighted(text: String, highlight: Color): AnnotatedString = buildAnnotatedString {
+    Unclear.runs(text).forEach { (words, unclear) ->
+        if (unclear) withStyle(SpanStyle(color = highlight, background = highlight.copy(alpha = 0.18f), fontWeight = FontWeight.SemiBold)) { append(words) }
+        else append(words)
+    }
 }

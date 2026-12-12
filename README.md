@@ -12,7 +12,8 @@ Plan: `docs/quickcue_implementation_plan.md`.
 - **Milestone 2 (done):** microphone foreground service that keeps listening with the screen off;
   desk audio cut at pauses into ~25 s pieces and transcribed by Gemini with speaker labels; live
   captions with Android's speech recognizer; the meeting saved as a WAV on the phone; speaker names
-  correctable from the transcript during the meeting.
+  and words correctable from the transcript during the meeting, with words the transcriber was
+  unsure of highlighted for confirmation and attendee names from the brief as one-tap labels.
 - **Milestone 3:** vault with playback, search and file export; whole-recording re-transcription
   after the meeting; more transcription and AI providers.
 

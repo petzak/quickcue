@@ -120,7 +120,7 @@ class GeminiClient(
         return segments.map { it.jsonObject }.mapNotNull {
             val spoken = it["text"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
             if (spoken.isEmpty()) null
-            else SpokenSegment(it["speaker"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty(), spoken)
+            else SpokenSegment(Unclear.strip(it["speaker"]?.jsonPrimitive?.contentOrNull.orEmpty()).trim(), spoken)
         }
     }
 
@@ -185,6 +185,8 @@ class GeminiClient(
             - Otherwise use "Speaker 1", "Speaker 2" and so on.
             - Keep labels stable. When a voice in the new audio matches a voice in the earlier audio, give it the same label that voice has in the earlier transcript. Only introduce a new label for a voice you have not heard before.
             - If you cannot tell who is speaking, reuse the most likely existing label instead of inventing a new one.
+
+            Flag what you are unsure of. When you cannot hear a word or short phrase clearly (often a name, a number, a date, or speech that is mumbled or talked over), still write your best guess and wrap it in double square brackets, like [[March 17]]. Mark only real doubt, and keep each marked stretch to a few words. Never put brackets in a speaker label.
 
             The new audio may start or end in the middle of a sentence; transcribe exactly what is there without completing it. Leave out filler sounds, and do not describe noises. If the new audio has no intelligible speech, return an empty list. Never invent words that were not said.
 

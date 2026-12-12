@@ -25,6 +25,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import app.quickcue.MeetingEngine
+import app.quickcue.ai.Unclear
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.draw.clip
 import androidx.compose.foundation.layout.wrapContentHeight
@@ -298,6 +299,8 @@ fun LiveScreen(
             onAdd = { app.scope.launch { engine.addNote(sessionId, it) } },
             onRename = { from, to -> app.scope.launch { engine.renameSpeaker(sessionId, from, to) } },
             onRelabel = { id, to -> app.scope.launch { engine.relabelLine(id, sessionId, to) } },
+            onEditWords = { id, words -> app.scope.launch { engine.editLine(id, sessionId, words) } },
+            attendees = remember(session?.briefMarkdown) { MeetingEngine.attendeeNames(session?.briefMarkdown.orEmpty()) },
             onDismiss = { showTranscript = false },
         )
     }
@@ -665,11 +668,16 @@ private fun TranscriptSheet(
     onAdd: (String) -> Unit,
     onRename: (from: String, to: String) -> Unit,
     onRelabel: (segmentId: Long, to: String) -> Unit,
+    onEditWords: (segmentId: Long, words: String) -> Unit,
+    attendees: List<String>,
     onDismiss: () -> Unit,
 ) {
     var note by rememberSaveable { mutableStateOf("") }
     var editing by remember { mutableStateOf<TranscriptSegment?>(null) }
+    var editingWords by remember { mutableStateOf<TranscriptSegment?>(null) }
     val speakers = remember(transcript) { transcript.mapNotNull { MeetingEngine.splitSpeaker(it)?.first }.distinct() }
+    val toConfirm = remember(transcript) { transcript.count { it.source != MeetingEngine.SOURCE_CORRECTION && Unclear.has(it.text) } }
+    val unclearColor = LocalSignals.current.watch
     val listState = rememberLazyListState()
     val fmt = remember { SimpleDateFormat("h:mm:ss a", Locale.getDefault()) }
     LaunchedEffect(transcript.size) {
@@ -678,18 +686,37 @@ private fun TranscriptSheet(
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
         val editingSeg = editing
         val editingParts = editingSeg?.let { MeetingEngine.splitSpeaker(it) }
-        if (editingSeg != null && editingParts != null) {
+        val wordsSeg = editingWords
+        if (wordsSeg != null) {
+            val parts = MeetingEngine.splitSpeaker(wordsSeg)
+            LineEditor(
+                speaker = parts?.first,
+                marked = parts?.second ?: wordsSeg.text,
+                onSave = { onEditWords(wordsSeg.id, it); editingWords = null },
+                onCancel = { editingWords = null },
+            )
+        } else if (editingSeg != null && editingParts != null) {
             // Shown in place of the list rather than as a dialog on top of the sheet.
             SpeakerEditor(
                 current = editingParts.first,
                 words = editingParts.second,
-                speakers = speakers,
+                speakers = speakers + attendees,
                 onRenameAll = { onRename(editingParts.first, it); editing = null },
                 onThisLine = { onRelabel(editingSeg.id, it); editing = null },
                 onCancel = { editing = null },
             )
         } else Column(Modifier.padding(horizontal = 20.dp).padding(bottom = 16.dp)) {
-            Text("Transcript", style = MaterialTheme.typography.titleLarge)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("Transcript", style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f))
+                if (toConfirm > 0) Pill(if (toConfirm == 1) "1 LINE TO CONFIRM" else "$toConfirm LINES TO CONFIRM", unclearColor)
+            }
+            if (transcript.isNotEmpty()) {
+                Text(
+                    "Tap a name to fix who spoke. Tap the words to fix or confirm them.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
             Spacer(Modifier.height(8.dp))
             if (transcript.isEmpty()) {
                 Text(
@@ -720,11 +747,19 @@ private fun TranscriptSheet(
                                             .padding(end = 12.dp)
                                             .wrapContentHeight(),
                                     )
-                                    Text(spoken.second, style = MaterialTheme.typography.bodyMedium)
+                                    Text(
+                                        unclearHighlighted(spoken.second, unclearColor),
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        modifier = Modifier.fillMaxWidth().clickable(onClickLabel = "Edit words") { editingWords = seg },
+                                    )
                                 }
                                 seg.source == MeetingEngine.SOURCE_CORRECTION ->
                                     Text(seg.text.trim('[', ']'), style = MaterialTheme.typography.bodySmall, color = LocalSignals.current.muted)
-                                else -> Text(seg.text, style = MaterialTheme.typography.bodyMedium)
+                                else -> Text(
+                                    unclearHighlighted(seg.text, unclearColor),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    modifier = Modifier.fillMaxWidth().clickable(onClickLabel = "Edit words") { editingWords = seg },
+                                )
                             }
                         }
                     }
@@ -746,6 +781,48 @@ private fun TranscriptSheet(
                 modifier = Modifier.fillMaxWidth().height(52.dp),
             ) { Text("Add note") }
         }
+    }
+}
+
+/** Lets you fix the words of a line. Saving also confirms any words that were flagged as unclear. */
+@Composable
+private fun LineEditor(speaker: String?, marked: String, onSave: (String) -> Unit, onCancel: () -> Unit) {
+    val original = remember(marked) { Unclear.strip(marked).trim() }
+    val doubted = remember(marked) { Unclear.words(marked) }
+    var words by rememberSaveable(marked) { mutableStateOf(original) }
+    val changed = words.trim() != original
+    Column(Modifier.padding(horizontal = 20.dp).padding(bottom = 16.dp)) {
+        Text(if (doubted.isEmpty()) "Edit this line" else "Did I hear this right?", style = MaterialTheme.typography.titleLarge)
+        if (speaker != null) {
+            Spacer(Modifier.height(4.dp))
+            Text(speaker, style = MaterialTheme.typography.labelLarge, color = LocalSignals.current.ask)
+        }
+        if (doubted.isNotEmpty()) {
+            Spacer(Modifier.height(8.dp))
+            Text(unclearHighlighted(marked, LocalSignals.current.watch), style = MaterialTheme.typography.bodyMedium)
+            Spacer(Modifier.height(4.dp))
+            Text(
+                "The highlighted words were hard to hear. Fix them below, or confirm if they're right.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        Spacer(Modifier.height(12.dp))
+        OutlinedTextField(
+            value = words,
+            onValueChange = { words = it },
+            label = { Text("What was said") },
+            keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
+            maxLines = 6,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        Spacer(Modifier.height(12.dp))
+        Button(
+            enabled = words.isNotBlank() && (changed || doubted.isNotEmpty()),
+            onClick = { onSave(words) },
+            modifier = Modifier.fillMaxWidth().height(52.dp),
+        ) { Text(if (!changed && doubted.isNotEmpty()) "Yes, that's right" else "Save") }
+        TextButton(onClick = onCancel, modifier = Modifier.fillMaxWidth()) { Text("Cancel") }
     }
 }
 

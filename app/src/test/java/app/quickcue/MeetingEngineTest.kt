@@ -244,6 +244,41 @@ class MeetingEngineTest {
     }
 
     @Test
+    fun editingALineConfirmsItAndTellsTheAiOnlyWhenWordsChanged() = runTest {
+        val dao = FakeDao(); val provider = FakeProvider()
+        val engine = MeetingEngine(dao, provider, model = { "m" }, scope = this, now = { 1000L })
+        val id = engine.startSession(Vibe.PROJECT_DELIVERY, "", "CHUNK")
+        val ids = engine.addTranscript(id, listOf("Dana: Launch moves to [[March 17]].", "Sam: Budget is [[fifteen]] thousand."))
+        advanceUntilIdle()
+        val before = provider.userMessages.size
+        assertTrue(provider.userMessages.last().contains("[[March 17]]"))      // the AI sees the doubt
+
+        engine.editLine(ids[0], id, "Launch moves to March 17.")             // confirmed as heard
+        advanceUntilIdle()
+        assertEquals("Dana: Launch moves to March 17.", dao.segments[0].text)
+        assertEquals(2, dao.segments.size)
+        assertEquals(before, provider.userMessages.size)
+
+        engine.editLine(ids[1], id, " Budget is fifty\nthousand. ")           // actually misheard
+        engine.editLine(ids[1], id, "   ")                                   // blank edits are ignored
+        advanceUntilIdle()
+        assertEquals("Sam: Budget is fifty thousand.", dao.segments[1].text)
+        assertEquals(MeetingEngine.SOURCE_CORRECTION, dao.segments[2].source)
+        assertEquals(before + 1, provider.userMessages.size)
+        assertTrue(provider.userMessages.last().contains("It now reads: Sam: Budget is fifty thousand."))
+    }
+
+    @Test
+    fun attendeeNamesAreReadFromTheBrief() {
+        assertEquals(
+            listOf("Dana Li", "Sam", "Priya"),
+            MeetingEngine.attendeeNames("Q1 review\n**Attendees:** Dana Li (PM) - owns launch, Sam and Priya, me\nGoal: decide the date"),
+        )
+        assertEquals(listOf("Dana", "Sam O'Neil"), MeetingEngine.attendeeNames("## Who's attending:\n- Dana (legal)\n- Sam O'Neil\n\nAgenda\n- Budget"))
+        assertEquals(emptyList<String>(), MeetingEngine.attendeeNames("Agenda: budget, timeline and risks"))
+    }
+
+    @Test
     fun privateQuestionIsAnsweredAndSaved() = runTest {
         val dao = FakeDao(); val provider = FakeProvider()
         val engine = engine(dao, provider)
