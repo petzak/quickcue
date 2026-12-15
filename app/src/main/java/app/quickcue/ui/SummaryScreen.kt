@@ -1,6 +1,28 @@
 package app.quickcue.ui
 
 import android.content.ClipData
+import android.media.AudioAttributes
+import android.media.MediaPlayer
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.core.content.FileProvider
+import app.quickcue.Brief
+import app.quickcue.audio.Pcm
+import app.quickcue.audio.RecordingName
+import app.quickcue.audio.RecordingSaver
+import app.quickcue.audio.SaveState
+import app.quickcue.audio.Wav
+import app.quickcue.data.MeetingSession
+import app.quickcue.data.Settings
+import kotlinx.coroutines.delay
 import android.content.ClipboardManager
 import android.content.Context
 import app.quickcue.MeetingEngine
@@ -30,6 +52,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -72,13 +95,19 @@ fun SummaryScreen(app: QuickCueApp, sessionId: Long, onBack: () -> Unit) {
     var editing by remember { mutableStateOf<LiveTruthItem?>(null) }
     var sending by rememberSaveable { mutableStateOf<String?>(null) }   // "EMAIL" or "SHARE" while choosing what to include
     val autoStopped by app.autoStopped.collectAsStateWithLifecycle()
+    val settings by app.prefs.settings.collectAsStateWithLifecycle(initialValue = Settings())
+    // The meeting's own recording. Looked up again once the meeting is marked finished, when the file is complete.
+    val audio = remember(session?.audioFilePath, session?.status) {
+        session?.audioFilePath?.let(::File)?.takeIf { it.exists() && it.length() > Wav.HEADER_BYTES }
+    }
+    val audioSeconds = audio?.let { (it.length() - Wav.HEADER_BYTES) / Pcm.BYTES_PER_SECOND }
 
     fun text(includePrivate: Boolean, includeTranscript: Boolean): String? {
         val s = session ?: return null
-        val full = Export.markdown(s, ledger, signals, qa, transcript, includePrivate, includeTranscript)
+        val full = Export.markdown(s, ledger, signals, qa, transcript, includePrivate, includeTranscript, audioSeconds)
         // Android can't hand very long text to another app; a multi-hour transcript is left out instead of failing.
         return if (full.length <= MAX_SHARE_CHARS) full
-        else Export.markdown(s, ledger, signals, qa, transcript, includePrivate, includeTranscript = false) +
+        else Export.markdown(s, ledger, signals, qa, transcript, includePrivate, includeTranscript = false, audioSeconds = audioSeconds) +
             "\n(Transcript left out: too long to send this way. Use Copy instead.)\n"
     }
 
@@ -91,7 +120,7 @@ fun SummaryScreen(app: QuickCueApp, sessionId: Long, onBack: () -> Unit) {
                     enabled = session != null,
                     onClick = {
                         val s = session ?: return@TextButton
-                        val md = Export.markdown(s, ledger, signals, qa, transcript)
+                        val md = Export.markdown(s, ledger, signals, qa, transcript, audioSeconds = audioSeconds)
                         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                         cm.setPrimaryClip(ClipData.newPlainText("QuickCue meeting", md))
                         Toast.makeText(context, "Copied as Markdown", Toast.LENGTH_SHORT).show()
@@ -120,15 +149,12 @@ fun SummaryScreen(app: QuickCueApp, sessionId: Long, onBack: () -> Unit) {
                         style = MonoLabel,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
-                    val audio = remember(s.audioFilePath) { s.audioFilePath?.let(::File)?.takeIf { it.exists() } }
-                    if (audio != null) {
-                        Text(
-                            "Recording saved on this phone · ${audio.length() / (1024 * 1024)} MB",
-                            style = MonoLabel,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
+                    remember(s.briefMarkdown) { Brief.title(s.briefMarkdown) }?.let { name ->
+                        Text(name, style = MaterialTheme.typography.titleMedium)
                     }
                 }
+
+                if (audio != null) RecordingCard(app, s, audio, settings)
 
                 autoStopped?.takeIf { it.first == sessionId }?.let { (_, reason) ->
                     SectionCard(Modifier.fillMaxWidth()) {
@@ -326,6 +352,196 @@ fun SummaryScreen(app: QuickCueApp, sessionId: Long, onBack: () -> Unit) {
 }
 
 /**
+ * The meeting's recording: listen to it, copy it to the user's folder under a name they choose,
+ * or hand it to another app. Works for any meeting that still has its recording, however old.
+ */
+@Composable
+private fun RecordingCard(app: QuickCueApp, s: MeetingSession, audio: File, settings: Settings) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val states by app.recordings.state.collectAsStateWithLifecycle()
+    val state = states[s.id]
+    var naming by rememberSaveable { mutableStateOf(false) }
+    val seconds = (audio.length() - Wav.HEADER_BYTES).coerceAtLeast(0) / Pcm.BYTES_PER_SECOND
+    val folder = RecordingSaver.labelOf(settings)
+
+    SectionCard(Modifier.fillMaxWidth()) {
+        Text("Recording", style = MaterialTheme.typography.titleMedium)
+        Text(
+            "${Export.clock(seconds)} \u00b7 ${maxOf(1, audio.length() / (1024 * 1024))} MB kept inside QuickCue",
+            style = MonoLabel,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Spacer(Modifier.height(4.dp))
+        RecordingPlayer(audio, seconds * 1000)
+        Spacer(Modifier.height(4.dp))
+        when (state) {
+            SaveState.Working -> Row(verticalAlignment = Alignment.CenterVertically) {
+                CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                Spacer(Modifier.width(12.dp))
+                Text("Preparing the copy\u2026", style = MaterialTheme.typography.bodyMedium)
+            }
+            is SaveState.Failed -> Text(state.reason, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.error)
+            else -> {
+                Text(
+                    if (s.recordingSavedAs.isNotBlank()) "Copied to ${s.recordingSavedAs}" else "Not copied to $folder yet.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = if (s.recordingSavedAs.isNotBlank()) LocalSignals.current.truth else MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                if (state is SaveState.Note) {
+                    Text(state.text, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+        }
+        Spacer(Modifier.height(8.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(enabled = state != SaveState.Working, onClick = { naming = true }) {
+                Text(if (s.recordingSavedAs.isBlank()) "Save to folder" else "Save again")
+            }
+            OutlinedButton(
+                enabled = state != SaveState.Working,
+                onClick = {
+                    scope.launch {
+                        val file = runCatching { app.recordings.fileToShare(s.id) }.getOrNull()
+                        if (file == null) {
+                            Toast.makeText(context, "The recording couldn't be prepared for sharing.", Toast.LENGTH_LONG).show()
+                            return@launch
+                        }
+                        try {
+                            val uri = FileProvider.getUriForFile(context, "${context.packageName}.files", file)
+                            val send = Intent(Intent.ACTION_SEND)
+                                .setType(if (file.extension.equals("wav", true)) RecordingSaver.WAV_MIME else RecordingSaver.M4A_MIME)
+                                .putExtra(Intent.EXTRA_STREAM, uri)
+                                .putExtra(Intent.EXTRA_SUBJECT, file.nameWithoutExtension)
+                                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                            // The chooser passes the read permission on only when the file is also set as clip data.
+                            send.clipData = ClipData.newRawUri(file.name, uri)
+                            context.startActivity(Intent.createChooser(send, "Share recording"))
+                        } catch (e: Exception) {
+                            Toast.makeText(context, "No app could take the recording.", Toast.LENGTH_LONG).show()
+                        }
+                    }
+                },
+            ) { Text("Share recording") }
+        }
+    }
+
+    if (naming) {
+        RecordingNameDialog(
+            initial = s.recordingName.ifBlank { RecordingName.suggest(s.briefMarkdown, s.startedAt) },
+            folder = folder,
+            onSave = { name ->
+                naming = false
+                // On the app's scope: the copy carries on if this screen is closed.
+                app.scope.launch { app.recordings.save(s.id, name) }
+            },
+            onDismiss = { naming = false },
+        )
+    }
+}
+
+/** Asks what to call the copy of a recording. */
+@Composable
+internal fun RecordingNameDialog(initial: String, folder: String, onSave: (String) -> Unit, onDismiss: () -> Unit) {
+    var name by rememberSaveable { mutableStateOf(initial) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        modifier = FormDialogModifier,
+        properties = FormDialogProperties,
+        title = { Text("Save the recording") },
+        text = {
+            Column {
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { name = it.replace("\n", "") },
+                    label = { Text("Recording name") },
+                    maxLines = 2,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    "A copy goes to $folder. QuickCue keeps its own.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        },
+        confirmButton = { Button(onClick = { onSave(name) }) { Text("Save") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+    )
+}
+
+/** Play, pause and scrub through the recording. The player is only created on the first tap of Play. */
+@Composable
+private fun RecordingPlayer(file: File, totalMs: Long) {
+    val context = LocalContext.current
+    var player by remember(file) { mutableStateOf<MediaPlayer?>(null) }
+    var playing by remember(file) { mutableStateOf(false) }
+    var positionMs by remember(file) { mutableLongStateOf(0L) }
+    var dragging by remember(file) { mutableStateOf<Float?>(null) }
+
+    DisposableEffect(file) {
+        onDispose {
+            runCatching { player?.release() }
+            player = null
+        }
+    }
+    LaunchedEffect(playing) {
+        while (playing) {
+            if (dragging == null) player?.let { p -> runCatching { positionMs = p.currentPosition.toLong() } }
+            delay(250)
+        }
+    }
+
+    val toggle: () -> Unit = toggle@{
+        val p = player ?: try {
+            MediaPlayer().apply {
+                setAudioAttributes(
+                    AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build()
+                )
+                setDataSource(file.absolutePath)
+                prepare()
+                setOnCompletionListener {
+                    playing = false
+                    positionMs = 0
+                    runCatching { it.seekTo(0) }
+                }
+                if (positionMs > 0) seekTo(positionMs.toInt())
+            }.also { player = it }
+        } catch (e: Exception) {
+            Toast.makeText(context, "This recording can't be played on this phone.", Toast.LENGTH_LONG).show()
+            return@toggle
+        }
+        runCatching {
+            if (playing) p.pause() else p.start()
+            playing = !playing
+        }
+    }
+
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        FilledTonalButton(onClick = toggle) { Text(if (playing) "Pause" else "Play") }
+        Slider(
+            value = dragging ?: if (totalMs > 0) (positionMs.toFloat() / totalMs).coerceIn(0f, 1f) else 0f,
+            onValueChange = { dragging = it },
+            onValueChangeFinished = {
+                dragging?.let { fraction ->
+                    positionMs = (fraction * totalMs).toLong()
+                    player?.let { p -> runCatching { p.seekTo(positionMs.toInt()) } }
+                }
+                dragging = null
+            },
+            enabled = totalMs > 0,
+            modifier = Modifier.weight(1f).padding(horizontal = 12.dp),
+        )
+        Text(
+            "${Export.clock(positionMs / 1000)} / ${Export.clock(totalMs / 1000)}",
+            style = MonoLabel,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+}
+
+/**
  * What this meeting's AI calls cost, worked out from the token counts the APIs returned. It is an
  * estimate for the user's eyes only: it is never part of an email, share or copy.
  */
@@ -401,7 +617,7 @@ private fun SendDialog(email: Boolean, onDismiss: () -> Unit, onSend: (includePr
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Checkbox(checked = includePrivate, onCheckedChange = { includePrivate = it })
-                    Text("My notes and private chat")
+                    Text("My notes, private chat and goals")
                 }
             }
         },

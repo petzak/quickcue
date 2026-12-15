@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Files QuickCue may hand to another app when the user taps Share on a recording. -->
+<paths>
+    <cache-path name="export" path="export/" />
+    <files-path name="recordings" path="recordings/" />
+</paths>

@@ -108,6 +108,10 @@ data class MeetingSession(
     val endedAt: Long? = null,
     val audioFilePath: String? = null,
     val status: String = SessionStatus.ACTIVE,
+    /** The name the user gave the recording, without an extension. Empty until they name it. */
+    @ColumnInfo(defaultValue = "") val recordingName: String = "",
+    /** Where the copy for the user went, such as "Recordings/QuickCue/2026-05-04_1530.m4a". Empty when not copied yet. */
+    @ColumnInfo(defaultValue = "") val recordingSavedAs: String = "",
 )
 
 @Entity(indices = [Index("sessionId"), Index(value = ["sessionId", "stableKey"], unique = true)])
@@ -208,6 +212,16 @@ interface QuickCueDao {
     @Query("SELECT * FROM MeetingSession WHERE status = 'COMPLETED' ORDER BY startedAt DESC LIMIT :limit")
     fun recentSessions(limit: Int): Flow<List<MeetingSession>>
 
+    @Query("SELECT COUNT(*) FROM MeetingSession WHERE status = 'COMPLETED'")
+    fun completedCount(): Flow<Int>
+
+    // Single-column updates, so they can never undo a change made to the rest of the row meanwhile.
+    @Query("UPDATE MeetingSession SET recordingName = :name WHERE id = :id")
+    suspend fun setRecordingName(id: Long, name: String)
+
+    @Query("UPDATE MeetingSession SET recordingName = :name, recordingSavedAs = :savedAs WHERE id = :id")
+    suspend fun setRecordingSaved(id: Long, name: String, savedAs: String)
+
     // Ledger
     @Query("SELECT * FROM LiveTruthItem WHERE sessionId = :sessionId ORDER BY id")
     fun ledger(sessionId: Long): Flow<List<LiveTruthItem>>
@@ -288,7 +302,7 @@ interface QuickCueDao {
         AboutMeProfile::class, MeetingSession::class, LiveTruthItem::class,
         SignalItem::class, TranscriptSegment::class, PrivateQaEntry::class, ApiUsage::class,
     ],
-    version = 3,
+    version = 4,
     exportSchema = true,
 )
 abstract class QuickCueDb : RoomDatabase() {
@@ -312,6 +326,14 @@ abstract class QuickCueDb : RoomDatabase() {
                         "calls INTEGER NOT NULL, inputTokens INTEGER NOT NULL, cacheReadTokens INTEGER NOT NULL, " +
                         "cacheWriteTokens INTEGER NOT NULL, outputTokens INTEGER NOT NULL, PRIMARY KEY(sessionId, provider, model))"
                 )
+            }
+        }
+
+        /** Adds the recording's name and where its copy was saved. */
+        val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE MeetingSession ADD COLUMN recordingName TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE MeetingSession ADD COLUMN recordingSavedAs TEXT NOT NULL DEFAULT ''")
             }
         }
     }

@@ -35,6 +35,13 @@ class FakeDao : QuickCueDao {
     override suspend fun sessionOnce(id: Long) = sessions.find { it.id == id }
     override fun activeSession(): Flow<MeetingSession?> = emptyFlow()
     override fun recentSessions(limit: Int): Flow<List<MeetingSession>> = emptyFlow()
+    override fun completedCount(): Flow<Int> = emptyFlow()
+    override suspend fun setRecordingName(id: Long, name: String) {
+        sessions.replaceAll { if (it.id == id) it.copy(recordingName = name) else it }
+    }
+    override suspend fun setRecordingSaved(id: Long, name: String, savedAs: String) {
+        sessions.replaceAll { if (it.id == id) it.copy(recordingName = name, recordingSavedAs = savedAs) else it }
+    }
 
     override fun ledger(sessionId: Long): Flow<List<LiveTruthItem>> = emptyFlow()
     override suspend fun ledgerOnce(sessionId: Long) = ledger.filter { it.sessionId == sessionId }

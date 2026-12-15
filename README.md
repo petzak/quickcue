@@ -30,8 +30,15 @@ Plan: `docs/quickcue_implementation_plan.md`.
   About Me; the AI can retire a Watch Out the meeting settled (shown as "Settled"); words left
   unconfirmed are listed on the summary; an API cost estimate per meeting on the summary, from the
   token counts each API returns. Database schema 3.
-- **Milestone 3:** vault with playback, search and file export; whole-recording re-transcription
-  after the meeting; more transcription and AI providers.
+- **0.4.0:** the recording is copied to a folder the user can reach (default `Recordings/QuickCue`,
+  or one picked in Settings) under a name typed at Finish, as a compressed M4A with the WAV as the
+  fallback; Play, Save and Share on any meeting's summary; the home screen can list every meeting.
+  Reads the structured brief: likely speakers as one-tap names, the file-name line as the recording
+  name, the goals section shown on the Cues page and kept out of shared copies. Speaker rules
+  tightened (an unsure voice stays "Speaker N"; a listed name is never proof), the ledger keeps
+  certainty as spoken, and shared notes carry an audio coverage line. Database schema 4.
+- **Milestone 3:** search across meetings; whole-recording re-transcription after the meeting; more
+  transcription and AI providers.
 
 ## Build
 

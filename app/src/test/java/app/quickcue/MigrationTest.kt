@@ -50,7 +50,7 @@ class MigrationTest {
 
         // Room checks the upgraded tables against what this version expects and throws on any mismatch.
         val db = Room.databaseBuilder(context, QuickCueDb::class.java, name)
-            .addMigrations(QuickCueDb.MIGRATION_1_2, QuickCueDb.MIGRATION_2_3).allowMainThreadQueries().build()
+            .addMigrations(QuickCueDb.MIGRATION_1_2, QuickCueDb.MIGRATION_2_3, QuickCueDb.MIGRATION_3_4).allowMainThreadQueries().build()
         try {
             runBlocking {
                 val dao = db.dao()
@@ -90,7 +90,7 @@ class MigrationTest {
         old.close()
 
         val db = Room.databaseBuilder(context, QuickCueDb::class.java, name)
-            .addMigrations(QuickCueDb.MIGRATION_1_2, QuickCueDb.MIGRATION_2_3).allowMainThreadQueries().build()
+            .addMigrations(QuickCueDb.MIGRATION_1_2, QuickCueDb.MIGRATION_2_3, QuickCueDb.MIGRATION_3_4).allowMainThreadQueries().build()
         try {
             runBlocking {
                 val dao = db.dao()
@@ -105,6 +105,50 @@ class MigrationTest {
                 dao.saveUsage(app.quickcue.data.ApiUsage(7, "Claude", "claude-opus-5-5", calls = 1, inputTokens = 10, outputTokens = 2))
                 dao.saveUsage(app.quickcue.data.ApiUsage(7, "Claude", "claude-opus-5-5", calls = 2, inputTokens = 20, outputTokens = 4))
                 assertEquals(2, dao.usageOnce(7).single().calls)
+            }
+        } finally {
+            db.close()
+            context.deleteDatabase(name)
+        }
+    }
+
+    @Test
+    fun aVersion3DatabaseKeepsItsRecordingAndGainsTheNameColumns() {
+        val name = "migration-test-3.db"
+        context.deleteDatabase(name)
+        val schema = Json.parseToJsonElement(File("schemas/app.quickcue.data.QuickCueDb/3.json").readText())
+            .jsonObject["database"]!!.jsonObject
+        val old = context.openOrCreateDatabase(name, Context.MODE_PRIVATE, null)
+        schema["entities"]!!.jsonArray.map { it.jsonObject }.forEach { entity ->
+            val table = entity["tableName"]!!.jsonPrimitive.content
+            old.execSQL(entity["createSql"]!!.jsonPrimitive.content.replace("\${TABLE_NAME}", table))
+            entity["indices"]?.jsonArray?.forEach {
+                old.execSQL(it.jsonObject["createSql"]!!.jsonPrimitive.content.replace("\${TABLE_NAME}", table))
+            }
+        }
+        schema["setupQueries"]!!.jsonArray.forEach { old.execSQL(it.jsonPrimitive.content) }
+        // A meeting recorded on 0.3.3, before recordings could be named or copied out.
+        old.execSQL("INSERT INTO MeetingSession (id, title, vibe, briefMarkdown, providerUsed, captureMode, startedAt, endedAt, status, audioFilePath) VALUES (7, 'Old meeting', 'PROJECT', 'brief', 'CLAUDE', 'CHUNK', 1, 9, 'COMPLETED', '/data/recordings/meeting_7.wav')")
+        old.version = 3
+        old.close()
+
+        val db = Room.databaseBuilder(context, QuickCueDb::class.java, name)
+            .addMigrations(QuickCueDb.MIGRATION_1_2, QuickCueDb.MIGRATION_2_3, QuickCueDb.MIGRATION_3_4).allowMainThreadQueries().build()
+        try {
+            runBlocking {
+                val dao = db.dao()
+                val before = dao.sessionOnce(7)!!
+                assertEquals("/data/recordings/meeting_7.wav", before.audioFilePath)
+                assertEquals("", before.recordingName)
+                assertEquals("", before.recordingSavedAs)
+                dao.setRecordingName(7, "2026-05-04_1530_Launch")
+                assertEquals("2026-05-04_1530_Launch", dao.sessionOnce(7)!!.recordingName)
+                dao.setRecordingSaved(7, "Launch", "Recordings/QuickCue/Launch.m4a")
+                val after = dao.sessionOnce(7)!!
+                assertEquals("Launch", after.recordingName)
+                assertEquals("Recordings/QuickCue/Launch.m4a", after.recordingSavedAs)
+                // Nothing else on the row moved.
+                assertEquals(before.copy(recordingName = "Launch", recordingSavedAs = "Recordings/QuickCue/Launch.m4a"), after)
             }
         } finally {
             db.close()

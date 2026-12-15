@@ -63,6 +63,14 @@ data class Settings(
     val autoStopSilenceMin: Int = 20,
     /** Finish the meeting after this many minutes in total. 0 turns it off. */
     val autoStopMaxMin: Int = 240,
+    /** The folder the user picked for recordings, as a tree URI. Empty means the default folder. */
+    val recordingFolderUri: String = "",
+    /** That folder in words, such as "Internal storage/QuickCue". */
+    val recordingFolderLabel: String = "",
+    /** "M4A" (compressed, small) or "WAV" (the original, about 115 MB an hour). */
+    val recordingFormat: String = "M4A",
+    /** Copy each recording to the folder when its meeting ends. */
+    val autoCopyRecording: Boolean = true,
 )
 
 /** Encrypts small secrets with an AES-256-GCM key that never leaves the Android Keystore. */
@@ -119,6 +127,10 @@ class Prefs(private val context: Context, private val vault: KeyVault = KeyVault
     private val smartSpeakers = booleanPreferencesKey("smart_speakers")
     private val autoStopSilence = intPreferencesKey("auto_stop_silence_min")
     private val autoStopMax = intPreferencesKey("auto_stop_max_min")
+    private val recordingFolderUri = stringPreferencesKey("recording_folder_uri")
+    private val recordingFolderLabel = stringPreferencesKey("recording_folder_label")
+    private val recordingFormat = stringPreferencesKey("recording_format")
+    private val autoCopyRecording = booleanPreferencesKey("auto_copy_recording")
 
     val settings: Flow<Settings> = context.dataStore.data.map { p ->
         Settings(
@@ -135,6 +147,10 @@ class Prefs(private val context: Context, private val vault: KeyVault = KeyVault
             smartSpeakers = p[smartSpeakers] ?: true,
             autoStopSilenceMin = p[autoStopSilence] ?: 20,
             autoStopMaxMin = p[autoStopMax] ?: 240,
+            recordingFolderUri = p[recordingFolderUri].orEmpty(),
+            recordingFolderLabel = p[recordingFolderLabel].orEmpty(),
+            recordingFormat = p[recordingFormat] ?: "M4A",
+            autoCopyRecording = p[autoCopyRecording] ?: true,
         )
     }
 
@@ -169,4 +185,11 @@ class Prefs(private val context: Context, private val vault: KeyVault = KeyVault
     suspend fun setSmartSpeakers(on: Boolean) = context.dataStore.edit { it[smartSpeakers] = on }
     suspend fun setAutoStopSilence(minutes: Int) = context.dataStore.edit { it[autoStopSilence] = minutes }
     suspend fun setAutoStopMax(minutes: Int) = context.dataStore.edit { it[autoStopMax] = minutes }
+    /** An empty [uri] goes back to the default folder. */
+    suspend fun setRecordingFolder(uri: String, label: String) = context.dataStore.edit {
+        it[recordingFolderUri] = uri
+        it[recordingFolderLabel] = label
+    }
+    suspend fun setRecordingFormat(format: String) = context.dataStore.edit { it[recordingFormat] = format }
+    suspend fun setAutoCopyRecording(on: Boolean) = context.dataStore.edit { it[autoCopyRecording] = on }
 }

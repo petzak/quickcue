@@ -27,11 +27,21 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.DialogProperties
 import app.quickcue.ai.Unclear
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
 val CardShape = RoundedCornerShape(20.dp)
+
+/**
+ * For a pop-up that holds a text box: the app sets its width (the screen less a margin, up to the
+ * usual maximum) instead of leaving it to Android's default dialog width. With the default width a
+ * text box inside never finishes laying out in the screen tests, so these pop-ups could not be
+ * tested; sized this way they settle in one pass. Pass both to AlertDialog.
+ */
+val FormDialogProperties = DialogProperties(usePlatformDefaultWidth = false)
+val FormDialogModifier = Modifier.padding(horizontal = 24.dp)
 
 /** Largest text file QuickCue will import. Bigger files are almost certainly the wrong pick. */
 const val MAX_IMPORT_BYTES = 512 * 1024

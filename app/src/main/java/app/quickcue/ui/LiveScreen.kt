@@ -114,6 +114,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.quickcue.Banner
+import app.quickcue.Brief
+import app.quickcue.audio.RecordingName
+import app.quickcue.audio.RecordingSaver
 import app.quickcue.BannerKind
 import app.quickcue.Export
 import app.quickcue.QuickCueApp
@@ -178,6 +181,8 @@ fun LiveScreen(
     var showFinish by rememberSaveable { mutableStateOf(false) }
     var showType by rememberSaveable { mutableStateOf(false) }
     var finishing by rememberSaveable { mutableStateOf(false) }
+    // What the user typed as the recording's name in the Finish box. Null until they change the suggestion.
+    var recordingName by rememberSaveable { mutableStateOf<String?>(null) }
     var pendingQuestion by rememberSaveable { mutableStateOf<String?>(null) }
     var qaError by rememberSaveable { mutableStateOf<String?>(null) }
     // The agent's latest reply, shown under the cues until dismissed, so a note never pulls you off them.
@@ -228,6 +233,7 @@ fun LiveScreen(
     val text = remember(settings.xlText) { cueText(settings.xlText) }
     val review = remember(transcript) { reviewItems(transcript) }
     val attendees = remember(session?.briefMarkdown) { MeetingEngine.attendeeNames(session?.briefMarkdown.orEmpty()) }
+    val goals = remember(session?.briefMarkdown) { Brief.goals(session?.briefMarkdown.orEmpty()) }
 
     fun send(message: String) {
         pendingQuestion = message
@@ -310,6 +316,8 @@ fun LiveScreen(
                             WatchCard(alerts, settled, text) { app.scope.launch { dao.dismissSignal(it.id) } }
                         }
                         val truthCard: @Composable () -> Unit = { TruthCard(ledger, text, session?.vibe.orEmpty()) { editing = it } }
+                        // What the brief told QuickCue the user wants, so they can see what the cues are built on.
+                        val goalsCard: @Composable () -> Unit = { if (goals.isNotEmpty()) GoalsCard(goals, text) }
 
                         BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
                             if (maxWidth >= 600.dp) {
@@ -322,13 +330,16 @@ fun LiveScreen(
                                         // An active alert goes first so it is never below the fold on a short screen.
                                         if (alerts.isNotEmpty()) { watchCard(); askCard() } else { askCard(); watchCard() }
                                     }
-                                    Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(vertical = 8.dp)) { truthCard() }
+                                    Column(
+                                        Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(vertical = 8.dp),
+                                        verticalArrangement = Arrangement.spacedBy(16.dp),
+                                    ) { goalsCard(); truthCard() }
                                 }
                             } else {
                                 Column(
                                     Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 8.dp),
                                     verticalArrangement = Arrangement.spacedBy(16.dp),
-                                ) { askCard(); watchCard(); truthCard() }
+                                ) { askCard(); watchCard(); goalsCard(); truthCard() }
                             }
                         }
                         val strip = if (pendingQuestion != null) "Thinking\u2026" else replyStrip
@@ -391,16 +402,50 @@ fun LiveScreen(
             onDismiss = { showType = false },
         )
     } else if (showFinish) {
+        // A recorded meeting gets its recording copied to the user's folder; this is where they name it.
+        val namesRecording = session?.captureMode == CaptureMode.CHUNK && settings.autoCopyRecording && session?.audioFilePath != null
+        val suggested = remember(session?.briefMarkdown, session?.startedAt, session?.recordingName) {
+            session?.recordingName?.ifBlank { null } ?: RecordingName.suggest(session?.briefMarkdown.orEmpty(), session?.startedAt ?: 0L)
+        }
         AlertDialog(
             onDismissRequest = { showFinish = false },
+            // Only the version with a name box needs the app-set width; without one it stays as it was.
+            modifier = if (namesRecording) FormDialogModifier else Modifier,
+            properties = if (namesRecording) FormDialogProperties else DialogProperties(),
             title = { Text("Finish this meeting?") },
-            text = { Text("QuickCue transcribes the last of the audio, does one last check of your ledger, then saves the meeting.") },
+            text = {
+                Column {
+                    Text("QuickCue transcribes the last of the audio, does one last check of your ledger, then saves the meeting.")
+                    if (namesRecording) {
+                        Spacer(Modifier.height(16.dp))
+                        OutlinedTextField(
+                            value = recordingName ?: suggested,
+                            // Two lines so a long name from the brief shows in full; Enter never adds a line break.
+                            onValueChange = { recordingName = it.replace("\n", "") },
+                            label = { Text("Recording name") },
+                            maxLines = 2,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            "A copy goes to ${RecordingSaver.labelOf(settings)} when the meeting ends.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            },
             confirmButton = {
                 Button(onClick = {
                     showFinish = false
                     finishing = true
+                    val name = if (namesRecording) RecordingName.clean(recordingName ?: suggested) else ""
                     // Runs on the app's scope; the screen moves on when the meeting is marked done.
-                    app.scope.launch { app.finishMeeting(sessionId) }
+                    app.scope.launch {
+                        // Stored before the meeting ends, so the copy made at the end already has its name.
+                        if (name.isNotEmpty()) dao.setRecordingName(sessionId, name)
+                        app.finishMeeting(sessionId)
+                    }
                 }) { Text("Finish") }
             },
             dismissButton = {
@@ -783,6 +828,26 @@ private fun TruthCard(ledger: List<LiveTruthItem>, text: CueText, vibe: String, 
                 Spacer(Modifier.height(14.dp))
                 Text(LedgerCategory.label(cat, vibe).uppercase(), style = MonoLabel, color = LocalSignals.current.muted)
                 items.forEach { LedgerRow(it, text, onEdit) }
+            }
+        }
+    }
+}
+
+/** The goals section of the brief, as QuickCue was given it. Read-only: it is there to check, not to act on. */
+@Composable
+private fun GoalsCard(goals: List<Brief.Goal>, text: CueText) {
+    CueCard {
+        CardLabel("FROM YOUR BRIEF", LocalSignals.current.muted)
+        goals.forEach { goal ->
+            Column(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
+                if (goal.kind.isNotEmpty()) {
+                    Text(
+                        goal.kind.uppercase(),
+                        style = MonoLabel,
+                        color = if (goal.kind == Brief.DONT_AGREE) LocalSignals.current.watch else LocalSignals.current.ask,
+                    )
+                }
+                Text(goal.text, style = text.small, color = MaterialTheme.colorScheme.onSurface)
             }
         }
     }
@@ -1255,6 +1320,8 @@ fun EditLedgerDialog(
     var done by remember(item.id) { mutableStateOf(item.isCompleted) }
     AlertDialog(
         onDismissRequest = onDismiss,
+        modifier = FormDialogModifier,
+        properties = FormDialogProperties,
         title = { Text(LedgerCategory.label(item.category)) },
         text = {
             Column {

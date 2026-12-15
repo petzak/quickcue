@@ -45,6 +45,7 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -55,6 +56,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import app.quickcue.Brief
 import app.quickcue.Export
 import app.quickcue.QuickCueApp
 import app.quickcue.data.Settings
@@ -91,7 +93,11 @@ fun LaunchpadScreen(
     val signals = LocalSignals.current
     val about by dao.aboutMe().collectAsStateWithLifecycle(initialValue = null)
     val active by dao.activeSession().collectAsStateWithLifecycle(initialValue = null)
-    val recent by dao.recentSessions(10).collectAsStateWithLifecycle(initialValue = emptyList())
+    // The start screen stays short: the last few meetings, with the rest one tap away.
+    var showAll by rememberSaveable { mutableStateOf(false) }
+    val recent by remember(showAll) { dao.recentSessions(if (showAll) ALL_MEETINGS else RECENT_MEETINGS) }
+        .collectAsStateWithLifecycle(initialValue = emptyList())
+    val total by remember { dao.completedCount() }.collectAsStateWithLifecycle(initialValue = 0)
 
     var vibe by rememberSaveable { mutableStateOf(Vibe.AUTO) }
     var brief by rememberSaveable { mutableStateOf("") }
@@ -246,7 +252,7 @@ fun LaunchpadScreen(
                         placeholder = {
                             Text(
                                 if (vibe == Vibe.PERSONAL) "Optional. What's on your mind, or who you're talking with and what you want out of it."
-                                else "Optional. Paste the agenda and what you want out of it. Add a line like \"Attendees: Dana, Sam\" to get their names as one-tap speaker labels."
+                                else "Optional. Paste your brief or the agenda, and what you want out of it. A list of attendees or likely speakers gives you their names as one-tap speaker labels."
                             )
                         },
                         modifier = Modifier.fillMaxWidth().heightIn(min = 120.dp, max = 260.dp),
@@ -311,7 +317,7 @@ fun LaunchpadScreen(
 
                 if (recent.isNotEmpty()) {
                     Text(
-                        "Recent meetings",
+                        if (showAll) "All meetings \u00b7 ${recent.size}" else "Recent meetings",
                         style = MaterialTheme.typography.titleMedium,
                         modifier = Modifier.padding(start = 4.dp, top = 8.dp),
                     )
@@ -324,6 +330,10 @@ fun LaunchpadScreen(
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Column(Modifier.weight(1f)) {
                                     Text(fmt.format(Date(s.startedAt)), style = MaterialTheme.typography.bodyLarge)
+                                    // The meeting's name, when its brief gave one.
+                                    remember(s.briefMarkdown) { Brief.title(s.briefMarkdown) }?.let { name ->
+                                        Text(name, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    }
                                     Text(
                                         "${Vibe.label(s.vibe)} · ${Export.duration(s)}",
                                         style = MonoLabel,
@@ -333,6 +343,11 @@ fun LaunchpadScreen(
                                 Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null)
                             }
                         }
+                    }
+                    if (!showAll && total > recent.size) {
+                        TextButton(onClick = { showAll = true }, modifier = Modifier.fillMaxWidth()) { Text("Show all $total meetings") }
+                    } else if (showAll && total > RECENT_MEETINGS) {
+                        TextButton(onClick = { showAll = false }, modifier = Modifier.fillMaxWidth()) { Text("Show recent only") }
                     }
                 }
                 Spacer(Modifier.height(24.dp))
@@ -398,3 +413,7 @@ private fun InfoRow(label: String, value: String, onClick: (() -> Unit)?) {
         if (onClick != null) Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null)
     }
 }
+
+private const val RECENT_MEETINGS = 10
+/** Far more than anyone keeps; a plain cap so the list query stays bounded. */
+private const val ALL_MEETINGS = 2000

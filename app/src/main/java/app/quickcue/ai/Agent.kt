@@ -132,6 +132,7 @@ object Agent {
             - When someone is addressed by name ("Sam, do you have the timing?"), the reply that follows is almost always that person, and it stays that person through the back-and-forth that follows.
             - What a person says shows who they are: their role and employer in the brief, what they own, what they say they did or will do, who they speak for.
             - A person does not thank, answer or address themselves. A question and its answer come from different people.
+            - The brief may list attendees or likely speakers. That list can be incomplete, people on it may never speak, and people not on it may. Never assign a name only because it is on the list.
             - "Me" is the user, the person described in <about_me>. Lines that state the user's own work, commitments or position are theirs.
             - Lines marked with a check mark after the number had their speaker set by the user. They are correct: never change them, and use them as fixed points for the lines around them.
             - <user_corrections> are things the user told you about speakers. Follow them.

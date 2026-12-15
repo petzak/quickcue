@@ -200,12 +200,13 @@ class GeminiClient(
             Transcribe the NEW AUDIO word for word, in the language spoken. Split it into segments, one per stretch of speech by one person, in order.
 
             Speaker labels are what matter most:
-            - Label the user "Me" when you can tell which voice is close to the phone.
-            - Use a person's real name once the conversation makes it clear who they are, for example when someone is addressed by name and answers. The background may list who is attending.
+            - Label the user "Me" only for the voice that is physically close to the phone: direct and full, with the sound of the room around it. A voice coming out of the laptop's speaker is never "Me", however loud or clear it is. What is said helps too: the user does not answer their own question or address themselves by name.
+            - Use a person's real name only once the conversation makes it clear who they are: someone is addressed by name and answers, or says who they are. Once a voice has earned a name this way, keep it.
+            - The background may list attendees or likely speakers. Use that list for spelling, never as proof of who is talking: it can be incomplete, people on it may stay silent, and people not on it may speak. Never give a voice a name only because the name is on the list, and never default to the first name listed.
             - Otherwise use "Speaker 1", "Speaker 2" and so on.
             - Keep labels stable. When a voice in the new audio matches a voice in the earlier audio, give it the same label that voice has in the earlier transcript. Only introduce a new label for a voice you have not heard before.
             - Use the flow of the conversation as well as the sound. When someone is addressed by name, the voice that answers is almost always that person. What someone says about their own work, team or company tells you who they are.
-            - If you cannot tell who is speaking, reuse the most likely existing label instead of inventing a new one.
+            - If you cannot tell who is speaking, do not guess a name. When you recognize the voice from the earlier audio, keep the label it has there, even if that is "Speaker 2". When you do not, give it the next unused "Speaker" number. A wrong name is worse than "Speaker 3": the user sees unnamed voices in a list and names them with one tap, but a confident wrong name goes unnoticed.
 
             Flag what you are unsure of. When you cannot hear a word or short phrase clearly (often a name, a number, a date, or speech that is mumbled or talked over), still write your best guess and wrap it in double square brackets, like [[March 17]]. Mark only real doubt, and keep each marked stretch to a few words. Never put brackets in a speaker label.
 

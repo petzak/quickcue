@@ -11,6 +11,10 @@ import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.hasSetTextAction
+import app.quickcue.audio.Pcm
+import app.quickcue.audio.RecordingFolder
+import app.quickcue.audio.RecordingSaver
+import app.quickcue.audio.Wav
 import app.quickcue.data.AboutMeProfile
 import app.quickcue.data.ApiUsage
 import app.quickcue.data.LiveTruthItem
@@ -307,7 +311,7 @@ class ScreensSmokeTest {
 
         rule.onNodeWithText("Share").performClick()
         waitFor("Share this meeting")
-        rule.onNodeWithText("My notes and private chat").performClick()
+        rule.onNodeWithText("My notes, private chat and goals").performClick()
         rule.onAllNodesWithText("Share").onLast().performClick()
         val chooser = org.robolectric.Shadows.shadowOf(app).nextStartedActivity
         @Suppress("DEPRECATION")
@@ -375,5 +379,210 @@ class ScreensSmokeTest {
         // No second meeting is started; the running one comes to the front.
         waitFor("Who owns the final go/no-go")
         assert(runBlocking { app.db.dao().activeSession().first() }!!.id == id)
+    }
+
+    // ---- Recordings, the brief's goals and the full meeting list ----
+
+    private val newBrief = """
+        # Transcription Brief: Rollout sync
+
+        File name: 2026-05-04_1530_AB12-CD34_Rollout-Sync
+        Date: Mon 5/4/26, 3:30-4:00 PM ET | Organizer: Dana Li
+
+        ## Alex's goals (for Alex and QuickCue; Transcriber: do not treat as spoken)
+        Ask: Who signs off the pilot sites?
+        Decide: Go-live date for the first ten sites
+        Don't agree to: Taking on the refunds flow before launch
+
+        ## Likely speakers (from the last 2 instances)
+        - Dana Li - PM - owns the launch date
+        - Sam O'Neil - finance - owns the budget
+        12 invited; others may speak.
+
+        ## Topic
+        Weekly rollout check.
+    """.trimIndent()
+
+    private data class Copied(val name: String, val mime: String)
+    private val copied = java.util.concurrent.CopyOnWriteArrayList<Copied>()
+
+    /** Swaps the phone's shared storage and audio encoder for stand-ins that record what they were asked to do. */
+    private fun useStandInFolder() {
+        app.recordings = RecordingSaver(
+            dao = app.db.dao(),
+            settings = { app.prefs.settings.first() },
+            cacheDir = app.cacheDir,
+            folder = { _ -> RecordingFolder { _, name, mime -> copied += Copied(name, mime); "Recordings/QuickCue/$name" } },
+            encode = { _, out -> out.writeBytes(ByteArray(2048) { 1 }) },
+        )
+    }
+
+    /** Puts [seconds] of recorded audio where a meeting's recording lives and points the meeting at it. */
+    private fun giveRecording(id: Long, seconds: Int = 95) = runBlocking {
+        val file = java.io.File(app.filesDir, "recordings/meeting_$id.wav").apply { parentFile!!.mkdirs() }
+        file.writeBytes(Wav.wrap(ByteArray(seconds * Pcm.BYTES_PER_SECOND)))
+        val dao = app.db.dao()
+        dao.updateSession(dao.sessionOnce(id)!!.copy(audioFilePath = file.absolutePath))
+        file
+    }
+
+    @Test
+    @Config(qualifiers = "w412dp-h915dp-night-xxhdpi")
+    fun aRecordedMeetingIsNamedAtFinishAndCanBePlayedSavedAndShared() {
+        useStandInFolder()
+        val id = runBlocking { app.engine.startSession(Vibe.PROJECT_DELIVERY, newBrief, CaptureMode.CHUNK) }
+        val wav = giveRecording(id)
+        waitFor("MEETING IN PROGRESS")
+        rule.onNodeWithText("MEETING IN PROGRESS").performScrollTo().performClick()
+        waitFor("MIC OFF")
+
+        // The brief's goals are on the Cues page exactly as QuickCue was given them.
+        waitFor("FROM YOUR BRIEF")
+        rule.onNodeWithText("Who signs off the pilot sites?").performScrollTo().assertExists()
+        rule.onNodeWithText("DON'T AGREE TO").assertExists()
+        rule.onNodeWithText("Taking on the refunds flow before launch").assertExists()
+        shot("16-live-goals-from-brief")
+
+        // Likely speakers from the brief are one-tap names.
+        assert(MeetingEngine.attendeeNames(newBrief) == listOf("Dana Li", "Sam O'Neil"))
+
+        // Finish asks what to call the recording, prefilled from the brief's file-name line.
+        rule.onNodeWithText("Finish").performClick()
+        waitFor("Finish this meeting?")
+        rule.onNodeWithText("A copy goes to Recordings/QuickCue when the meeting ends.").assertExists()
+        rule.onNodeWithText("2026-05-04_1530_AB12-CD34_Rollout-Sync").assertExists()
+        shot("17-finish-recording-name")
+        rule.onNode(hasSetTextAction() and androidx.compose.ui.test.hasText("2026-05-04_1530_AB12-CD34_Rollout-Sync"))
+            .performTextReplacement("Rollout sync: May 4")
+        rule.onAllNodesWithText("Finish")[1].performClick()
+        waitFor("Meeting saved")
+        // The summary is headed by the meeting's name and the copy was made under the typed name, cleaned for a file.
+        waitFor("Copied to Recordings/QuickCue/Rollout sync- May 4.m4a")
+        rule.onNodeWithText("Rollout sync").assertExists()
+        assert(copied.toList() == listOf(Copied("Rollout sync- May 4.m4a", "audio/mp4"))) { copied }
+        rule.onNodeWithText("Recording").performScrollTo().assertExists()
+        rule.onNodeWithText("01:35 \u00b7 2 MB kept inside QuickCue").assertExists()
+        rule.onNodeWithText("Share recording").performScrollTo().assertExists()
+        shot("18-summary-recording")
+
+        // Play and pause.
+        org.robolectric.shadows.ShadowMediaPlayer.addMediaInfo(
+            org.robolectric.shadows.util.DataSource.toDataSource(wav.absolutePath),
+            org.robolectric.shadows.ShadowMediaPlayer.MediaInfo(95_000, 0),
+        )
+        rule.onNodeWithText("Play").performClick()
+        waitFor("Pause")
+        rule.onNodeWithText("Pause").performClick()
+        waitFor("Play")
+
+        // Save again under another name.
+        rule.onNodeWithText("Save again").performClick()
+        waitFor("Save the recording")
+        rule.onNodeWithText("A copy goes to Recordings/QuickCue. QuickCue keeps its own.").assertExists()
+        shot("19-save-recording-dialog")
+        rule.onNode(hasSetTextAction() and androidx.compose.ui.test.hasText("Rollout sync- May 4")).performTextReplacement("Rollout week 3")
+        rule.onNodeWithText("Save").performClick()
+        waitFor("Copied to Recordings/QuickCue/Rollout week 3.m4a")
+        assert(copied.last() == Copied("Rollout week 3.m4a", "audio/mp4")) { copied }
+
+        // Share hands the compressed file to another app, readable by it.
+        rule.onNodeWithText("Share recording").performClick()
+        rule.waitUntil(5000) { org.robolectric.Shadows.shadowOf(app).peekNextStartedActivity() != null }
+        val chooser = org.robolectric.Shadows.shadowOf(app).nextStartedActivity
+        @Suppress("DEPRECATION")
+        val send = chooser.getParcelableExtra<android.content.Intent>(android.content.Intent.EXTRA_INTENT)!!
+        @Suppress("DEPRECATION")
+        val stream = send.getParcelableExtra<android.net.Uri>(android.content.Intent.EXTRA_STREAM)!!
+        assert(send.action == android.content.Intent.ACTION_SEND && send.type == "audio/mp4") { send }
+        assert(stream.authority == "app.quickcue.files" && stream.lastPathSegment == "Rollout week 3.m4a") { stream }
+        assert(send.flags and android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION != 0 && send.clipData != null) { send }
+
+        // The email keeps the goals out unless private notes are ticked, and says how much audio there is.
+        rule.onNodeWithText("Email").performClick()
+        waitFor("Email this meeting")
+        rule.onNodeWithText("Open email").performClick()
+        val body = org.robolectric.Shadows.shadowOf(app).nextStartedActivity.getStringExtra(android.content.Intent.EXTRA_TEXT).orEmpty()
+        assert(body.contains("Audio: 01:35 recorded, starting ")) { body }
+        assert(!body.contains("refunds flow") && !body.contains("Who signs off") && body.contains("## Likely speakers")) { body }
+    }
+
+    @Test
+    @Config(qualifiers = "w412dp-h915dp-night-xxhdpi")
+    fun aMeetingRecordedBeforeThisVersionCanStillBeSaved() {
+        useStandInFolder()
+        // What 0.3.3 left behind: a finished meeting with its recording, never named and never copied.
+        val id = runBlocking {
+            val id = app.engine.startSession(Vibe.PROFESSIONAL, "", CaptureMode.CHUNK)
+            app.engine.finish(id)
+            id
+        }
+        giveRecording(id, seconds = 30)
+        // Enough older meetings that the home screen folds them away.
+        runBlocking { repeat(11) { app.engine.finish(app.engine.startSession(Vibe.PERSONAL, "# Catch-up ${it + 1}")) } }
+
+        waitFor("Recent meetings")
+        rule.onNodeWithText("Show all 12 meetings").performScrollTo().assertExists()
+        shot("20-launchpad-recent")
+        rule.onNodeWithText("Show all 12 meetings").performClick()
+        waitFor("All meetings \u00b7 12")
+        rule.onNodeWithText("Show recent only").performScrollTo().assertExists()
+        rule.onNodeWithText("Catch-up 1").performScrollTo().assertExists()   // a meeting's name comes from its brief
+        shot("21-launchpad-all-meetings")
+
+        // The oldest one is the recorded meeting; nothing was copied on its own.
+        rule.onAllNodesWithText("Professional", substring = true).onLast().performScrollTo().performClick()
+        waitFor("Meeting saved")
+        waitFor("Not copied to Recordings/QuickCue yet.")
+        assert(copied.isEmpty()) { copied }
+        rule.onNodeWithText("Play").assertExists()
+        rule.onNodeWithText("Save to folder").performScrollTo().performClick()
+        waitFor("Save the recording")
+        rule.onNodeWithText("Save").performClick()
+        waitFor("Copied to Recordings/QuickCue/")
+        assert(copied.single().let { Regex("\\d{4}-\\d{2}-\\d{2}_\\d{4}\\.m4a").matches(it.name) }) { copied }
+        rule.onNodeWithText("Save again").assertExists()
+        shot("22-summary-old-meeting-saved")
+    }
+
+    @Test
+    @Config(qualifiers = "w412dp-h915dp-night-xxhdpi")
+    fun settingsSayWhereRecordingsGo() {
+        waitFor("Quick start")
+        rule.onNodeWithContentDescription("Settings").performClick()
+        waitFor("Test Claude")
+        rule.onNodeWithText("Recordings").performScrollTo().assertExists()
+        rule.onNodeWithText("Recordings/QuickCue").assertExists()
+        rule.onNodeWithText("Choose folder").performScrollTo().assertExists()
+        rule.onAllNodesWithText("Use default").assertCountEquals(0)
+        rule.onNodeWithText("Copy after each meeting").performScrollTo().assertExists()
+        shot("23-settings-recordings")
+        // A picked folder is named in words and can be dropped again.
+        runBlocking { app.prefs.setRecordingFolder("content://com.android.externalstorage.documents/tree/primary%3AQuickCue", "Internal storage/QuickCue") }
+        waitFor("Internal storage/QuickCue")
+        rule.onNodeWithText("Use default").performScrollTo().performClick()
+        waitFor("Recordings/QuickCue")
+        rule.onNodeWithText("WAV \u00b7 original").performScrollTo().performClick()
+        waitFor("The recording exactly as captured")
+        rule.onNodeWithText("M4A \u00b7 small").performClick()
+        waitFor("Compressed like a voice memo")
+    }
+
+    @Test
+    @Config(qualifiers = "w412dp-h915dp-night-xxhdpi")
+    fun aLedgerLineCanBeEditedByHand() {
+        val id = seedLiveMeeting()
+        waitFor("MEETING IN PROGRESS")
+        rule.onNodeWithText("MEETING IN PROGRESS").performScrollTo().performClick()
+        waitFor("Send the revised rollout deck")
+        rule.onNodeWithText("Send the revised rollout deck").performScrollTo().performClick()
+        waitFor("Done")
+        shot("24-edit-ledger-dialog")
+        rule.onNode(hasSetTextAction() and androidx.compose.ui.test.hasText("Send the revised rollout deck"))
+            .performTextReplacement("Send the revised rollout deck and the budget")
+        rule.onNodeWithText("Done").performClick()
+        rule.onNodeWithText("Save").performClick()
+        waitFor("Send the revised rollout deck and the budget")
+        val row = runBlocking { app.db.dao().ledgerOnce(id) }.single { it.stableKey == "deck" }
+        assert(row.text == "Send the revised rollout deck and the budget" && row.isCompleted) { row }
     }
 }

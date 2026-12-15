@@ -559,7 +559,7 @@ class MeetingEngine(
         }
 
         private val attendeeHeading = Regex(
-            "^[\\s>#*\\-•]*(attendees|attending|participants|invitees|who(?:'|’)?s (?:attending|here|on the call|in the room))\\b([^:]{0,40})(?::\\s*(.*))?$",
+            "^[\\s>#*\\-•]*(attendees|attending|participants|invitees|(?:likely |expected |probable )?speakers|who(?:'|’)?s (?:attending|here|on the call|in the room))\\b([^:]{0,40})(?::\\s*(.*))?$",
             RegexOption.IGNORE_CASE,
         )
         private val attendeeInline = Regex("^[\\s>#*\\-•]*(with|people|present)\\**\\s*:\\s*(.+)$", RegexOption.IGNORE_CASE)
@@ -570,8 +570,9 @@ class MeetingEngine(
         /**
          * People named in the brief's attendee list, offered as one-tap choices when fixing a
          * speaker. Reads a line such as "Attendees: Dana (PM), Sam and Priya", and also a heading
-         * such as "## Attendees & Roles" followed by bullets like "- Dana Li - organizer", with
-         * group labels ("Vendor:") and several names on one bullet.
+         * such as "## Attendees & Roles" or "## Likely speakers (from the last 2 instances)" followed
+         * by bullets like "- Dana Li - organizer - owns the date", with group labels ("Vendor:") and
+         * several names on one bullet.
          */
         fun attendeeNames(brief: String): List<String> {
             val lines = brief.lines()

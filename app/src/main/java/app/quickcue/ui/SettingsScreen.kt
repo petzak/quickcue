@@ -1,5 +1,11 @@
 package app.quickcue.ui
 
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
@@ -38,11 +44,14 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import app.quickcue.QuickCueApp
 import app.quickcue.ai.AiError
+import app.quickcue.audio.DeviceFolder
+import app.quickcue.audio.RecordingSaver
 import app.quickcue.data.Settings
 import kotlinx.coroutines.launch
 
@@ -183,6 +192,8 @@ fun SettingsScreen(app: QuickCueApp, settings: Settings, onBack: () -> Unit) {
                     }
                 }
 
+                RecordingCard(app, settings)
+
                 SectionCard(Modifier.fillMaxWidth()) {
                     Text("Display", style = MaterialTheme.typography.titleMedium)
                     Spacer(Modifier.height(8.dp))
@@ -205,7 +216,7 @@ fun SettingsScreen(app: QuickCueApp, settings: Settings, onBack: () -> Unit) {
                 }
 
                 Text(
-                    "QuickCue ${app.packageManager.getPackageInfo(app.packageName, 0).versionName} · Keys are encrypted on this phone. Recordings and notes stay on this phone and are never backed up to the cloud. Audio and text are sent only to the AI services above, to do their job.",
+                    "QuickCue ${app.packageManager.getPackageInfo(app.packageName, 0).versionName} · Keys are encrypted on this phone. QuickCue's own notes and recordings stay on this phone and are never backed up to the cloud. The copy of a recording in your folder is an ordinary file: anything that syncs that folder will upload it. Audio and text are sent only to the AI services above, to do their job.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(horizontal = 4.dp, vertical = 8.dp),
@@ -330,6 +341,88 @@ private fun ProviderCard(
             }
         }
     }
+}
+
+/** Where the copy of each recording goes, in what format, and whether it is made automatically. */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun RecordingCard(app: QuickCueApp, settings: Settings) {
+    val context = LocalContext.current
+    val pickFolder = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        try {
+            // Without this the permission would end when the phone restarts.
+            context.contentResolver.takePersistableUriPermission(uri, FOLDER_FLAGS)
+        } catch (e: SecurityException) {
+            Toast.makeText(context, "That folder can't be used. Pick another one.", Toast.LENGTH_LONG).show()
+            return@rememberLauncherForActivityResult
+        }
+        releaseFolder(context, settings.recordingFolderUri, keep = uri.toString())
+        app.scope.launch { app.prefs.setRecordingFolder(uri.toString(), DeviceFolder.labelFor(uri)) }
+    }
+    val picked = settings.recordingFolderUri.isNotBlank()
+    SectionCard(Modifier.fillMaxWidth()) {
+        Text("Recordings", style = MaterialTheme.typography.titleMedium)
+        Text(
+            "When a meeting ends, a copy of its recording goes to a folder you can open in My Files. QuickCue keeps its own copy as well.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Spacer(Modifier.height(12.dp))
+        Text("Folder", style = MaterialTheme.typography.titleSmall)
+        Text(RecordingSaver.labelOf(settings), style = MaterialTheme.typography.bodyLarge)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            OutlinedButton(onClick = {
+                try {
+                    pickFolder.launch(null)
+                } catch (e: android.content.ActivityNotFoundException) {
+                    Toast.makeText(context, "This phone has no folder picker.", Toast.LENGTH_LONG).show()
+                }
+            }) { Text("Choose folder") }
+            if (picked) {
+                TextButton(onClick = {
+                    releaseFolder(context, settings.recordingFolderUri, keep = "")
+                    app.scope.launch { app.prefs.setRecordingFolder("", "") }
+                }) { Text("Use default") }
+            }
+        }
+        Text(
+            if (picked) "Recordings go to the folder you picked."
+            else "The default is in My Files under Internal storage. To keep recordings at the very top of your storage instead, tap Choose folder, make a new folder there and pick it.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Spacer(Modifier.height(12.dp))
+        Text("Save as", style = MaterialTheme.typography.titleSmall)
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            listOf(RecordingSaver.FORMAT_M4A to "M4A \u00b7 small", RecordingSaver.FORMAT_WAV to "WAV \u00b7 original").forEach { (format, label) ->
+                FilterChip(
+                    selected = settings.recordingFormat == format,
+                    onClick = { app.scope.launch { app.prefs.setRecordingFormat(format) } },
+                    label = { Text(label) },
+                )
+            }
+        }
+        Text(
+            if (settings.recordingFormat == RecordingSaver.FORMAT_WAV) "The recording exactly as captured, about 115 MB an hour."
+            else "Compressed like a voice memo, about 29 MB an hour. If this phone can't compress a recording, the WAV is saved instead.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        SwitchRow(
+            "Copy after each meeting",
+            "Off: nothing is copied until you tap Save on a meeting's summary.",
+            settings.autoCopyRecording,
+        ) { app.scope.launch { app.prefs.setAutoCopyRecording(it) } }
+    }
+}
+
+private const val FOLDER_FLAGS = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+
+/** Gives back the permission on a folder that is no longer the recording folder. */
+private fun releaseFolder(context: Context, old: String, keep: String) {
+    if (old.isBlank() || old == keep) return
+    runCatching { context.contentResolver.releasePersistableUriPermission(Uri.parse(old), FOLDER_FLAGS) }
 }
 
 @Composable
