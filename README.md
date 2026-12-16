@@ -37,6 +37,16 @@ Plan: `docs/quickcue_implementation_plan.md`.
   name, the goals section shown on the Cues page and kept out of shared copies. Speaker rules
   tightened (an unsure voice stays "Speaker N"; a listed name is never proof), the ledger keeps
   certainty as spoken, and shared notes carry an audio coverage line. Database schema 4.
+- **0.5.0:** three paces for a recorded meeting, picked at the start and switchable from the live
+  top bar next to the type. Live is the behavior so far. On demand records and transcribes in
+  ~90 s pieces and calls Claude only on Refresh, a Chat message, and one wrap-up at Finish (the
+  default for Personal); a long unread stretch is read in parts, and the summary can run a wrap-up
+  that did not finish. Record only keeps the recording and its copy and sends nothing to Gemini or
+  Claude, so it needs no Gemini key. Claude work is routed by job ("Smart picks", the default):
+  speaker names on Haiku 5.5, live cues on Sonnet 5.5, anything the user asked for on Opus 5.5;
+  "One model" keeps the old behavior. Shared recordings keep their `.m4a` ending, the meeting limit
+  goes up to 8 hours, the recording's header is kept current while recording, and the live top bar
+  holds its shape on narrow screens. Database schema 5.
 - **Milestone 3:** search across meetings; whole-recording re-transcription after the meeting; more
   transcription and AI providers.
 

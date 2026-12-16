@@ -10,6 +10,7 @@ import app.quickcue.audio.DeviceFolder
 import app.quickcue.audio.Listener
 import app.quickcue.audio.MicService
 import app.quickcue.audio.RecordingSaver
+import app.quickcue.data.Pace
 import app.quickcue.data.Prefs
 import app.quickcue.data.QuickCueDb
 import kotlinx.coroutines.CoroutineScope
@@ -40,14 +41,14 @@ class QuickCueApp : Application() {
         super.onCreate()
         prefs = Prefs(this)
         db = Room.databaseBuilder(this, QuickCueDb::class.java, "quickcue.db")
-            .addMigrations(QuickCueDb.MIGRATION_1_2, QuickCueDb.MIGRATION_2_3, QuickCueDb.MIGRATION_3_4)
+            .addMigrations(*QuickCueDb.MIGRATIONS)
             .build()
         val meter = UsageMeter(db.dao())
         claude = ClaudeClient(keyProvider = { prefs.claudeKey() }, onUsage = meter::record)
         engine = MeetingEngine(
             dao = db.dao(),
             provider = claude,
-            model = { prefs.settings.first().claudeModel },
+            model = { job -> prefs.settings.first().claudeModelFor(job) },
             scope = scope,
             smartSpeakers = { prefs.settings.first().smartSpeakers },
         )
@@ -80,6 +81,25 @@ class QuickCueApp : Application() {
             finishMeeting(sessionId)
             MicService.notifyStopped(this, "QuickCue stopped listening $reason. Your meeting is saved.")
         }
+    }
+
+    /**
+     * Changes a running meeting's pace: what the AI does from here on, and how the recorder cuts
+     * the audio. The recording itself carries on untouched.
+     */
+    suspend fun setPace(sessionId: Long, pace: String) {
+        engine.setPace(sessionId, pace)
+        listener.setPace(sessionId, pace)
+    }
+
+    /**
+     * Before the AI is asked something in an on-demand meeting, the audio recorded so far is
+     * transcribed, so the answer covers the last minute as well. A Live meeting is already current
+     * to within one piece and is not held up.
+     */
+    suspend fun catchUp(sessionId: Long) {
+        val pace = Pace.normalize(db.dao().sessionOnce(sessionId)?.pace.orEmpty())
+        if (pace == Pace.ON_DEMAND) listener.catchUp(sessionId)
     }
 
     /** The meeting that was ended automatically, and why, so its summary can say so. */

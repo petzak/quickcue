@@ -8,11 +8,13 @@ import app.quickcue.ai.ResolvedAlert
 import app.quickcue.ai.StrategistProvider
 import app.quickcue.ai.StrategyUpdate
 import app.quickcue.ai.WatchOut
+import app.quickcue.data.Pace
 import app.quickcue.data.SessionStatus
 import app.quickcue.data.SignalType
 import app.quickcue.data.Vibe
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
@@ -33,7 +35,10 @@ class MeetingEngineTest {
         var gate: CompletableDeferred<Unit>? = null
 
         val systems = mutableListOf<String>()
+        /** The model each request asked for, in order: syncs, chat and speaker checks alike. */
+        val models = mutableListOf<String>()
         override suspend fun sync(model: String, system: String, user: String): StrategyUpdate {
+            models += model
             systems += system
             userMessages += user
             gate?.await()
@@ -50,6 +55,7 @@ class MeetingEngineTest {
         val reviewAnswers = ArrayDeque<Any>()
         override suspend fun structured(model: String, system: String, user: String, schema: JsonObject, maxTokens: Int): String {
             val review = schema == Agent.reviewSchema
+            models += model
             structuredCalls += review to user
             val a = (if (review) reviewAnswers else chatAnswers).removeFirstOrNull()
                 ?: if (review) """{"fixes":[]}""" else """{"reply":"Say: let's confirm the date."}"""
@@ -608,5 +614,250 @@ class MeetingEngineTest {
         assertEquals(6000L, claude.cacheReadTokens); assertEquals(1800L, claude.cacheWriteTokens)
         assertEquals(1, dao.usageOnce(6).single().calls)
         assertEquals(3, dao.usage.size)
+    }
+
+    // ---- Paces: Live, On demand, Record only ----
+
+    /** An engine whose model is the name of the job, so a test can see which kind of model each request used. */
+    private fun TestScope.pacedEngine(dao: FakeDao, provider: FakeProvider, smartSpeakers: Boolean = false) =
+        MeetingEngine(
+            dao, provider, model = { it.name }, scope = this, now = { 100_000L }, smartSpeakers = { smartSpeakers },
+            reviewIntervalMs = 60_000,
+        )
+
+    @Test
+    fun onDemandAsksNothingUntilTheUserDoesThenCoversEverythingSoFar() = runTest {
+        val dao = FakeDao(); val provider = FakeProvider()
+        val engine = pacedEngine(dao, provider, smartSpeakers = true)
+        val id = engine.startSession(Vibe.PERSONAL, "", "CHUNK", Pace.ON_DEMAND)
+        assertEquals(Pace.ON_DEMAND, dao.sessions.single().pace)
+
+        engine.addTranscript(id, listOf("Me: First thought."))
+        advanceTimeBy(120_000)                      // well past the once-a-minute speaker check of a Live meeting
+        engine.addTranscript(id, listOf("Me: Second thought."))
+        engine.addNote(id, "typed while it runs")
+        advanceUntilIdle()
+        assertTrue("nothing may be sent on its own: ${provider.models}", provider.models.isEmpty())
+        assertTrue(dao.segments.none { it.isSynced })
+
+        provider.answers += StrategyUpdate(
+            askNext = listOf(AskNext("What is the next concrete step?")),
+            ledgerOperations = listOf(LedgerOp("ADD", "plan", "DECISION", "Start with the second idea")),
+        )
+        engine.refresh(id)
+        advanceUntilIdle()
+        // One request, on the model for things the user asked for, covering all three lines.
+        assertEquals(listOf("ASKED"), provider.models)
+        val sent = provider.userMessages.single()
+        assertTrue(sent.contains("Me: First thought.\nMe: Second thought.\ntyped while it runs"))
+        assertTrue(sent, sent.contains("The user asked for an update now"))
+        assertTrue(dao.segments.all { it.isSynced })
+        assertEquals("What is the next concrete step?", dao.signals.single().title)
+        assertEquals("Start with the second idea", dao.ledger.single().text)
+
+        // Back to waiting: a new line does not trigger anything.
+        engine.addTranscript(id, listOf("Me: Third thought."))
+        advanceUntilIdle()
+        assertEquals(1, provider.models.size)
+    }
+
+    @Test
+    fun aLineThatArrivesDuringAnOnDemandRequestWaitsForTheNextAsk() = runTest {
+        val dao = FakeDao(); val provider = FakeProvider()
+        val engine = pacedEngine(dao, provider)
+        val id = engine.startSession(Vibe.PROFESSIONAL, "", "CHUNK", Pace.ON_DEMAND)
+        engine.addTranscript(id, listOf("Dana: The date holds."))
+        provider.gate = CompletableDeferred()
+        engine.refresh(id)
+        advanceTimeBy(100)
+        assertTrue(engine.state.value.syncing)
+        engine.addTranscript(id, listOf("Sam: I will confirm with legal."))
+        provider.gate!!.complete(Unit)
+        advanceUntilIdle()
+
+        assertEquals(1, provider.userMessages.size)
+        assertEquals(listOf(true, false), dao.segments.map { it.isSynced })
+    }
+
+    @Test
+    fun recordOnlyAsksNothingEvenAtFinish() = runTest {
+        val dao = FakeDao(); val provider = FakeProvider()
+        val engine = pacedEngine(dao, provider, smartSpeakers = true)
+        val id = engine.startSession(Vibe.AUTO, "", "CHUNK", Pace.RECORD_ONLY)
+        engine.addNote(id, "a note typed during the recording")
+        advanceUntilIdle()
+        engine.finish(id)
+        advanceUntilIdle()
+
+        assertTrue(provider.models.isEmpty())
+        assertEquals(SessionStatus.COMPLETED, dao.sessions.single().status)
+        assertEquals("a note typed during the recording", dao.segments.single().text)   // kept, just never sent
+    }
+
+    @Test
+    fun eachKindOfWorkGoesToItsOwnModel() = runTest {
+        val dao = FakeDao(); val provider = FakeProvider()
+        val engine = pacedEngine(dao, provider, smartSpeakers = true)
+        val id = engine.startSession(Vibe.PROJECT_DELIVERY, "", "CHUNK")
+        assertEquals(Pace.LIVE, dao.sessions.single().pace)
+
+        // A Live piece of audio: the cue update, and the first speaker check.
+        engine.addTranscript(id, listOf("Speaker 1: Legal has not signed.", "Me: When will they?"))
+        advanceUntilIdle()
+        assertEquals(setOf("CUES", "NAMES"), provider.models.toSet())
+        assertEquals(2, provider.models.size)
+
+        // The Refresh button in a Live meeting is still a cue update.
+        engine.refresh(id); advanceUntilIdle()
+        assertEquals("CUES", provider.models.last())
+
+        // A question, and the last check at Finish, are things the user asked for.
+        engine.askPrivately(id, "What did they commit to?")
+        assertEquals("ASKED", provider.models.last())
+        engine.finish(id); advanceUntilIdle()
+        assertEquals("ASKED", provider.models.last())
+        assertTrue(provider.userMessages.last().contains("The meeting has ended"))
+    }
+
+    @Test
+    fun theModelPicksFollowTheSetting() {
+        val smart = app.quickcue.data.Settings()
+        assertEquals(app.quickcue.data.ClaudeRouting.SMART, smart.claudeRouting)
+        assertEquals("claude-haiku-5-5", smart.claudeModelFor(app.quickcue.data.ModelJob.NAMES))
+        assertEquals("claude-sonnet-5-5", smart.claudeModelFor(app.quickcue.data.ModelJob.CUES))
+        assertEquals("claude-opus-5-5", smart.claudeModelFor(app.quickcue.data.ModelJob.ASKED))
+        // One model for everything, whichever the user picked.
+        val single = smart.copy(claudeRouting = app.quickcue.data.ClaudeRouting.SINGLE, claudeModel = "claude-haiku-5-5")
+        app.quickcue.data.ModelJob.entries.forEach { assertEquals("claude-haiku-5-5", single.claudeModelFor(it)) }
+    }
+
+    @Test
+    fun aLongStretchIsReadInPartsAndQuestionsComeWithTheLastPart() = runTest {
+        val dao = FakeDao(); val provider = FakeProvider()
+        val engine = pacedEngine(dao, provider)
+        val id = engine.startSession(Vibe.PROFESSIONAL, "", "CHUNK", Pace.ON_DEMAND)
+        // Five stretches of 12,000 characters: two fit in a request, so three requests.
+        val stretch = "Dana: " + "word ".repeat(2400)
+        repeat(5) { engine.addTranscript(id, listOf(stretch.trim() + " end$it.")) }
+        advanceUntilIdle()
+        assertTrue(provider.models.isEmpty())
+        assertEquals(3, MeetingEngine.partsOf(dao.segments))
+
+        provider.answers += StrategyUpdate(ledgerOperations = listOf(LedgerOp("ADD", "a", "DECISION", "From part one")))
+        provider.answers += StrategyUpdate(ledgerOperations = listOf(LedgerOp("ADD", "b", "DECISION", "From part two")))
+        provider.answers += StrategyUpdate(askNext = listOf(AskNext("Where does this leave the date?")))
+        engine.refresh(id)
+        advanceUntilIdle()
+
+        assertEquals(3, provider.userMessages.size)
+        fun fresh(i: Int) = provider.userMessages[i].substringAfter("<new_transcript>")
+        assertTrue(fresh(0).contains("end0.") && fresh(0).contains("end1.") && !fresh(0).contains("end2."))
+        assertTrue(fresh(1).contains("end2.") && fresh(1).contains("end3.") && !fresh(1).contains("end4."))
+        assertTrue(fresh(2).contains("end4.") && !fresh(2).contains("end3."))
+        // The parts before the last are told more follows; only the last one is asked for questions.
+        assertTrue(fresh(0).contains("one part of a longer stretch") && fresh(1).contains("one part of a longer stretch"))
+        assertTrue(fresh(2).contains("The user asked for an update now") && !fresh(2).contains("one part of a longer stretch"))
+        // By the last part, what the earlier parts wrote is in the ledger it is shown.
+        assertTrue(provider.userMessages[2].substringBefore("<earlier_transcript>").contains("From part two"))
+        assertTrue(dao.segments.all { it.isSynced })
+        assertEquals(listOf("From part one", "From part two"), dao.ledger.map { it.text })
+        assertEquals("Where does this leave the date?", dao.signals.single().title)
+        assertNull(engine.state.value.catchUp)
+        assertFalse(engine.state.value.syncing)
+    }
+
+    @Test
+    fun aSingleVeryLongLineStillGoesOut() {
+        val long = app.quickcue.data.TranscriptSegment(id = 1, sessionId = 1, text = "x".repeat(MeetingEngine.MAX_SYNC_CHARS * 2), createdAt = 1)
+        val short = long.copy(id = 2, text = "short")
+        assertEquals(listOf(long), MeetingEngine.firstPart(listOf(long, short)))
+        assertEquals(2, MeetingEngine.partsOf(listOf(long, short)))
+        assertEquals(1, MeetingEngine.partsOf(emptyList()))
+    }
+
+    @Test
+    fun switchingBackToLiveCatchesUpAndCarriesOnByItself() = runTest {
+        val dao = FakeDao(); val provider = FakeProvider()
+        val engine = pacedEngine(dao, provider)
+        val id = engine.startSession(Vibe.PROJECT_DELIVERY, "", "CHUNK", Pace.ON_DEMAND)
+        engine.addTranscript(id, listOf("Dana: We slip a week."))
+        advanceUntilIdle()
+        assertTrue(provider.models.isEmpty())
+
+        engine.setPace(id, Pace.LIVE)
+        advanceUntilIdle()
+        assertEquals(Pace.LIVE, dao.sessions.single().pace)
+        assertEquals(listOf("CUES"), provider.models)
+        assertTrue(provider.userMessages.single().contains("Dana: We slip a week."))
+
+        engine.addTranscript(id, listOf("Sam: Fine by me."))
+        advanceUntilIdle()
+        assertEquals(2, provider.userMessages.size)
+
+        // And the other way: from Live to Record only, nothing more goes out.
+        engine.setPace(id, Pace.RECORD_ONLY)
+        engine.addTranscript(id, listOf("Dana: One more thing."))
+        engine.setType(id, Vibe.PERSONAL)             // a type change syncs right away only in a Live meeting
+        advanceUntilIdle()
+        assertEquals(2, provider.userMessages.size)
+        assertEquals(Vibe.PERSONAL, dao.sessions.single().vibe)
+        // A value from a newer or broken build reads as Live rather than crashing.
+        assertEquals(Pace.LIVE, Pace.normalize("SOMETHING_ELSE"))
+    }
+
+    @Test
+    fun finishWritesTheOnDemandWrapUpAndFinishNowSkipsTheWait() = runTest {
+        val dao = FakeDao(); val provider = FakeProvider()
+        val engine = pacedEngine(dao, provider)
+        val id = engine.startSession(Vibe.PROFESSIONAL, "", "CHUNK", Pace.ON_DEMAND)
+        engine.addTranscript(id, listOf("Dana: Launch is March 17.", "Me: I will send the deck Friday."))
+
+        // A wrap-up that never answers: Finish waits, well past the short limit a Live meeting gets.
+        provider.gate = CompletableDeferred()
+        val finishing = launch { engine.finish(id) }
+        advanceTimeBy(MeetingEngine.FINISH_TIMEOUT_MS + 5_000)
+        assertTrue(finishing.isActive)
+        assertEquals(SessionStatus.ACTIVE, dao.sessions.single().status)
+        assertTrue(provider.userMessages.single().contains("The meeting has ended"))
+        assertEquals(listOf("ASKED"), provider.models)
+
+        engine.finishNow()
+        advanceUntilIdle()
+        assertFalse(finishing.isActive)
+        assertEquals(SessionStatus.COMPLETED, dao.sessions.single().status)
+        assertTrue(dao.segments.none { it.isSynced })            // nothing was read, and nothing is lost
+
+        // From the summary: the wrap-up can be run after the meeting, and a failure comes back as its message.
+        provider.gate = null
+        provider.answers += AiError.Overloaded()
+        val failed = engine.wrapUp(id)
+        assertTrue(failed.exceptionOrNull() is AiError.Overloaded)
+        assertNull(engine.state.value.banner)
+        assertTrue(dao.segments.none { it.isSynced })
+
+        provider.answers += StrategyUpdate(ledgerOperations = listOf(LedgerOp("ADD", "launch", "DECISION", "Launch is March 17")))
+        assertTrue(engine.wrapUp(id).isSuccess)
+        assertTrue(dao.segments.all { it.isSynced })
+        assertEquals("Launch is March 17", dao.ledger.single().text)
+        // Nothing left to read: running it again asks nothing.
+        val calls = provider.userMessages.size
+        assertTrue(engine.wrapUp(id).isSuccess)
+        assertEquals(calls, provider.userMessages.size)
+    }
+
+    @Test
+    fun aSpeakerCorrectionIsStillRecheckedOnDemand() = runTest {
+        val dao = FakeDao(); val provider = FakeProvider()
+        val engine = pacedEngine(dao, provider, smartSpeakers = true)
+        val id = engine.startSession(Vibe.PROFESSIONAL, "", "CHUNK", Pace.ON_DEMAND)
+        engine.addTranscript(id, listOf("Speaker 1: Hello.", "Speaker 2: Hi.", "Speaker 1: Shall we start?"))
+        advanceUntilIdle()
+        assertTrue(provider.models.isEmpty())
+
+        // The user fixing a name is a request, so the re-read of who said what runs, on the light model. The cues still wait.
+        engine.renameSpeaker(id, "Speaker 1", "Dana")
+        advanceUntilIdle()
+        assertEquals(listOf("NAMES"), provider.models)
+        assertTrue(provider.userMessages.isEmpty())
     }
 }

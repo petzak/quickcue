@@ -39,6 +39,9 @@ class FakeDao : QuickCueDao {
     override suspend fun setRecordingName(id: Long, name: String) {
         sessions.replaceAll { if (it.id == id) it.copy(recordingName = name) else it }
     }
+    override suspend fun setPace(id: Long, pace: String) {
+        sessions.replaceAll { if (it.id == id) it.copy(pace = pace) else it }
+    }
     override suspend fun setRecordingSaved(id: Long, name: String, savedAs: String) {
         sessions.replaceAll { if (it.id == id) it.copy(recordingName = name, recordingSavedAs = savedAs) else it }
     }

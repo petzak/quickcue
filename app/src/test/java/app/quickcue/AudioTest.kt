@@ -78,6 +78,32 @@ class AudioTest {
     }
 
     @Test
+    fun aLongPieceIsNotEndedByABreathOnlyByARealLull() {
+        // An on-demand piece: 85 to 95 s, sent early only after 10 s of quiet.
+        val cutter = ChunkCutter(minFrames = 850, maxFrames = 950, longPauseFrames = 100)
+        // A 6 s remark, 5 s to think, another remark, then the room goes quiet. A Live piece would have gone out
+        // during the first pause; this one waits for the lull.
+        val cuts = run(cutter, List(60) { loud } + List(50) { quiet } + List(60) { loud } + List(120) { quiet })
+        assertEquals(270 to Decision.CUT_SEND, cuts.first())
+    }
+
+    /** Someone talking for [frames] frames, with the short gaps between words that real speech has. */
+    private fun talking(frames: Int) = List(frames) { if (it % 10 == 9) quiet else loud }
+
+    @Test
+    fun thePieceLengthCanChangeWhileRecording() {
+        val cutter = ChunkCutter(minFrames = 200, maxFrames = 300)
+        assertTrue(run(cutter, talking(190)).isEmpty())                // 19 s in, too early for a short piece to end
+        cutter.resize(850, 950, longPauseFrames = 100)
+        // Now a long piece: neither the 20 s minimum nor the 30 s maximum applies to it.
+        assertTrue(run(cutter, talking(400)).isEmpty())
+        cutter.resize(200, 300)
+        // Back to short pieces: it is already past their maximum, so it ends on the next frame.
+        assertEquals(listOf(1 to Decision.CUT_SEND), run(cutter, listOf(loud)))
+        assertEquals(ChunkCutter.LONG_PAUSE_FRAMES, cutter.longPauseFrames)
+    }
+
+    @Test
     fun flushEndsAPartialPiece() {
         val cutter = ChunkCutter(minFrames = 200, maxFrames = 300)
         assertNull(cutter.flush())

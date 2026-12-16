@@ -13,6 +13,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Assert.assertFalse
+import app.quickcue.data.Pace
 import app.quickcue.data.Vibe
 import org.junit.Test
 
@@ -166,5 +167,33 @@ class StrategistTest {
         assertEquals("$1.82", Pricing.dollars(1.8249))
         assertEquals("under $0.01", Pricing.dollars(0.004))
         assertEquals("$0.00", Pricing.dollars(0.0))
+    }
+
+    @Test
+    fun theClosingInstructionSaysWhatKindOfRequestThisIs() {
+        fun line(text: String) = app.quickcue.data.TranscriptSegment(id = 1, sessionId = 1, text = text, createdAt = 1)
+        fun message(fresh: List<app.quickcue.data.TranscriptSegment>, final: Boolean = false, more: Boolean = false, asked: Boolean = false) =
+            Strategist.syncUserMessage(emptyList(), emptyList(), emptyList(), fresh, isFinalPass = final, moreFollows = more, onRequest = asked)
+                .substringAfter("</new_transcript>")
+        val said = listOf(line("Dana: The date holds."))
+        assertTrue(message(said).contains("Process the new transcript and return this sync's update."))
+        assertTrue(message(said, asked = true).contains("The user asked for an update now"))
+        assertTrue(message(emptyList(), asked = true).contains("tapped Refresh"))
+        assertTrue(message(said, final = true, asked = true).contains("The meeting has ended"))
+        // A part with more to follow says so whatever the request is, so questions wait for the last part.
+        assertTrue(message(said, final = true, more = true, asked = true).contains("one part of a longer stretch"))
+        assertFalse(message(said, final = true, more = true).contains("The meeting has ended"))
+    }
+
+    @Test
+    fun thePaceHasADefaultPerTypeAndReadsSafely() {
+        assertEquals(Pace.ON_DEMAND, Pace.defaultFor(Vibe.PERSONAL))
+        listOf(Vibe.PROJECT_DELIVERY, Vibe.PROFESSIONAL, Vibe.AUTO, Vibe.TEAM, "").forEach { assertEquals(Pace.LIVE, Pace.defaultFor(it)) }
+        assertEquals(listOf("Live", "On demand", "Record only"), Pace.all.map(Pace::label))
+        assertEquals("Live", Pace.label(""))
+        // The export says how a meeting ran when it was not Live, so a short ledger explains itself.
+        val session = app.quickcue.data.MeetingSession(title = "t", vibe = Vibe.PERSONAL, briefMarkdown = "", providerUsed = "CLAUDE", captureMode = "CHUNK", startedAt = 0, endedAt = 60_000)
+        assertEquals("", app.quickcue.Export.paceNote(session))
+        assertTrue(app.quickcue.Export.markdown(session.copy(pace = Pace.RECORD_ONLY), emptyList(), emptyList(), emptyList(), emptyList()).contains("Personal \u00b7 Record only"))
     }
 }

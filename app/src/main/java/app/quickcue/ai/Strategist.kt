@@ -277,6 +277,10 @@ object Strategist {
         fresh: List<TranscriptSegment>,
         isFinalPass: Boolean,
         notes: List<String> = emptyList(),
+        /** True when [fresh] is one part of a longer stretch and the next request carries the rest. */
+        moreFollows: Boolean = false,
+        /** True when nothing runs automatically (an on-demand meeting) and the user asked for this update. */
+        onRequest: Boolean = false,
     ): String = buildString {
         appendLine(stateBlock(ledger, signals, notes))
         appendLine("<earlier_transcript>")
@@ -287,10 +291,14 @@ object Strategist {
         appendLine("</new_transcript>")
         append(
             when {
+                moreFollows ->
+                    "This is one part of a longer stretch of the conversation that is being caught up, and the next request carries what follows. Record what was agreed in ledgerOperations, settle alerts in resolvedAlerts, and raise a watchOut only for something real. Return an empty askNext for this part: questions come with the last part."
                 isFinalPass ->
                     "The meeting has ended. Do one last reconciliation of the ledger against everything above: add anything agreed that is missing and revise anything that changed. Return empty askNext and watchOut; resolvedAlerts may list alerts the meeting settled by its end."
                 fresh.isEmpty() ->
                     "The user tapped Refresh and wants fresh questions now. Return one or two new askNext questions based on where the conversation stands."
+                onRequest ->
+                    "The user asked for an update now; nothing was processed while they were not asking, so the new transcript may cover a long stretch. Bring the ledger up to date, raise a watchOut only for something that still matters, and return one or two askNext questions for where the conversation stands now."
                 else -> "Process the new transcript and return this sync's update."
             }
         )

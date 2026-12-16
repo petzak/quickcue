@@ -59,6 +59,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.quickcue.Brief
 import app.quickcue.Export
 import app.quickcue.QuickCueApp
+import app.quickcue.data.ClaudeRouting
+import app.quickcue.data.Pace
 import app.quickcue.data.Settings
 import app.quickcue.data.Vibe
 import androidx.compose.runtime.LaunchedEffect
@@ -104,7 +106,13 @@ fun LaunchpadScreen(
     var starting by rememberSaveable { mutableStateOf(false) }
     var showMicDenied by rememberSaveable { mutableStateOf(false) }
     val mode = settings.captureMode
-    val needsGeminiKey = mode == CaptureMode.CHUNK && !settings.hasGeminiKey
+    // The pace follows the type (a personal note starts on demand) until the user picks one for this start.
+    var pacePicked by rememberSaveable { mutableStateOf<String?>(null) }
+    val pace = pacePicked ?: Pace.defaultFor(vibe)
+    /** Paces are about what happens to recorded audio, so only desk audio has a choice. */
+    fun paceFor(captureMode: String) = if (captureMode == CaptureMode.CHUNK) pace else Pace.LIVE
+    // Record only sends nothing to Gemini, so it can start without a key.
+    val needsGeminiKey = mode == CaptureMode.CHUNK && !settings.hasGeminiKey && pace != Pace.RECORD_ONLY
 
     // Quick start is the same start as the main button, reachable without scrolling. It always
     // uses the microphone: desk audio, unless live captions is the chosen way of listening.
@@ -116,9 +124,10 @@ fun LaunchpadScreen(
         if (starting) return
         starting = true
         app.scope.launch {
-            val id = app.engine.startSession(vibe, brief, captureMode)
+            val id = app.engine.startSession(vibe, brief, captureMode, paceFor(captureMode))
             app.listener.start(id, captureMode)
             brief = ""
+            pacePicked = null
             starting = false
             onLive(id)
         }
@@ -140,7 +149,7 @@ fun LaunchpadScreen(
 
     /** One tap, no questions. The only stops are things recording cannot work without. */
     fun recordNowTapped(hasGeminiKey: Boolean, captureMode: String) {
-        if (captureMode == CaptureMode.CHUNK && !hasGeminiKey) {
+        if (captureMode == CaptureMode.CHUNK && !hasGeminiKey && pace != Pace.RECORD_ONLY) {
             Toast.makeText(context, "Add your Gemini API key first. It transcribes the recording.", Toast.LENGTH_LONG).show()
             onSettings()
             return
@@ -259,7 +268,11 @@ fun LaunchpadScreen(
                     )
 
                     Spacer(Modifier.height(20.dp))
-                    InfoRow("AI", "Claude · ${settings.claudeModel}", onSettings)
+                    InfoRow(
+                        "AI",
+                        if (settings.claudeRouting == ClaudeRouting.SMART) "Claude · smart picks (a model per job)" else "Claude · ${settings.claudeModel}",
+                        onSettings,
+                    )
                     InfoRow(
                         "About Me",
                         when {
@@ -284,13 +297,29 @@ fun LaunchpadScreen(
                     }
                     Text(
                         when (mode) {
-                            CaptureMode.CHUNK -> "Records the room and has Gemini transcribe it with speaker labels, about every ${settings.chunkSeconds} seconds. Best for laptop speakers and several voices."
+                            CaptureMode.CHUNK -> "Records the room. Gemini transcribes it with speaker labels, unless the pace is Record only. Best for laptop speakers and several voices."
                             CaptureMode.SPEECH -> "Instant captions from your phone's own speech recognition. No recording and no speaker labels."
                             else -> "No microphone. You type or paste notes on the Transcript page."
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
+
+                    if (mode == CaptureMode.CHUNK) {
+                        Spacer(Modifier.height(12.dp))
+                        Text("Pace", style = MaterialTheme.typography.titleMedium)
+                        Spacer(Modifier.height(8.dp))
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Pace.all.forEach { p ->
+                                FilterChip(selected = pace == p, onClick = { pacePicked = p }, label = { Text(Pace.label(p)) })
+                            }
+                        }
+                        Text(
+                            Pace.blurb(pace) + " You can switch during the meeting.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
 
                     Spacer(Modifier.height(20.dp))
                     Button(
@@ -309,6 +338,7 @@ fun LaunchpadScreen(
                                 active != null -> "Finish the meeting in progress first"
                                 needsGeminiKey -> "Add Gemini key to start"
                                 mode == CaptureMode.NOTES -> "Start meeting"
+                                mode == CaptureMode.CHUNK && pace == Pace.RECORD_ONLY -> "Start recording"
                                 else -> "Start listening"
                             }
                         )

@@ -122,6 +122,7 @@ import app.quickcue.Export
 import app.quickcue.QuickCueApp
 import app.quickcue.data.LedgerCategory
 import app.quickcue.data.LiveTruthItem
+import app.quickcue.data.Pace
 import app.quickcue.data.PrivateQaEntry
 import app.quickcue.data.SessionStatus
 import app.quickcue.data.Settings
@@ -188,8 +189,11 @@ fun LiveScreen(
     // The agent's latest reply, shown under the cues until dismissed, so a note never pulls you off them.
     var replyStrip by rememberSaveable { mutableStateOf<String?>(null) }
     var editing by remember { mutableStateOf<LiveTruthItem?>(null) }
+    // True while an on-demand request waits for the last audio to be transcribed, before the AI is asked.
+    var catchingUp by remember { mutableStateOf(false) }
 
     val session = sessionState
+    val pace = Pace.normalize(session?.pace.orEmpty())
     LaunchedEffect(session) {
         when {
             session === LOADING -> {}
@@ -236,14 +240,31 @@ fun LiveScreen(
     val goals = remember(session?.briefMarkdown) { Brief.goals(session?.briefMarkdown.orEmpty()) }
 
     fun send(message: String) {
-        pendingQuestion = message
         qaError = null
+        if (pace == Pace.RECORD_ONLY) {
+            // Record only asks no AI. What was typed is kept as a note in the transcript instead of being lost.
+            app.scope.launch { engine.addNote(sessionId, message) }
+            replyStrip = "Saved as a note. Record only is on, so Claude was not asked. Tap the type at the top to change the pace."
+            return
+        }
+        pendingQuestion = message
         replyStrip = null
         app.scope.launch {
+            app.catchUp(sessionId)
             engine.askPrivately(sessionId, message)
                 .onSuccess { replyStrip = it }
                 .onFailure { qaError = it.message ?: "Something went wrong."; replyStrip = qaError }
             pendingQuestion = null
+        }
+    }
+
+    /** The Refresh button. On demand, the audio so far is transcribed first so the questions are current. */
+    fun refresh() {
+        if (catchingUp) return
+        catchingUp = true
+        app.scope.launch {
+            try { app.catchUp(sessionId) } finally { catchingUp = false }
+            engine.refresh(sessionId)
         }
     }
 
@@ -252,7 +273,7 @@ fun LiveScreen(
         topBar = {
             LiveTopBar(
                 elapsed = elapsed,
-                syncing = state.syncing,
+                syncing = state.syncing || catchingUp,
                 pill = micPill(session?.captureMode ?: CaptureMode.NOTES, listen),
                 onMic = {
                     val mode = session?.captureMode ?: CaptureMode.NOTES
@@ -268,6 +289,8 @@ fun LiveScreen(
                 onToggleXl = { app.scope.launch { app.prefs.setXlText(!settings.xlText) } },
                 onFinish = { showFinish = true },
                 type = session?.vibe.orEmpty(),
+                // Typed notes and live captions have no recording to pace, so they show only the type.
+                pace = if (session?.captureMode == CaptureMode.CHUNK) pace else null,
                 onType = { showType = true },
                 page = pager.currentPage,
                 reviewCount = review.total,
@@ -280,14 +303,17 @@ fun LiveScreen(
                     app.scope.launch { engine.addNote(sessionId, it) }
                 }
             } else {
-                InputBar(placeholder = "Note, question or correction\u2026", sendLabel = "Send", busy = state.asking, singleLine = true, onSend = ::send)
+                InputBar(
+                    placeholder = if (pace == Pace.RECORD_ONLY) "Note to self (Claude is off)" else "Note, question or correction\u2026",
+                    sendLabel = "Send", busy = state.asking || pendingQuestion != null, singleLine = true, onSend = ::send,
+                )
             }
         },
     ) { pad ->
         Column(Modifier.padding(pad).fillMaxSize()) {
             listen.problem?.let { ProblemRow(it, onSettings) }
             state.banner?.let {
-                BannerRow(it, onSettings = onSettings, onRetry = { engine.refresh(sessionId) }, onDismiss = engine::clearBanner)
+                BannerRow(it, onSettings = onSettings, onRetry = ::refresh, onDismiss = engine::clearBanner)
             }
             HorizontalPager(state = pager, modifier = Modifier.fillMaxSize(), beyondViewportPageCount = 1) { page ->
                 when (page) {
@@ -306,16 +332,17 @@ fun LiveScreen(
                         val alerts = signals.filter { it.type == SignalType.WATCH_OUT && !it.isDismissed }
                         val askCard: @Composable () -> Unit = {
                             AskCard(
-                                asks = asks, text = text, syncing = state.syncing, hasTranscript = transcript.isNotEmpty(), listening = listen.active,
+                                asks = asks, text = text, syncing = state.syncing || catchingUp, hasTranscript = transcript.isNotEmpty(), listening = listen.active,
+                                pace = pace, progress = state.catchUp,
                                 onAsked = { app.scope.launch { dao.dismissSignal(it.id) } },
-                                onRefresh = { engine.refresh(sessionId) },
+                                onRefresh = ::refresh,
                             )
                         }
                         val watchCard: @Composable () -> Unit = {
                             val settled = signals.filter { it.type == SignalType.WATCH_OUT && it.resolvedHow.isNotBlank() }
-                            WatchCard(alerts, settled, text) { app.scope.launch { dao.dismissSignal(it.id) } }
+                            WatchCard(alerts, settled, text, pace) { app.scope.launch { dao.dismissSignal(it.id) } }
                         }
-                        val truthCard: @Composable () -> Unit = { TruthCard(ledger, text, session?.vibe.orEmpty()) { editing = it } }
+                        val truthCard: @Composable () -> Unit = { TruthCard(ledger, text, session?.vibe.orEmpty(), pace) { editing = it } }
                         // What the brief told QuickCue the user wants, so they can see what the cues are built on.
                         val goalsCard: @Composable () -> Unit = { if (goals.isNotEmpty()) GoalsCard(goals, text) }
 
@@ -356,12 +383,20 @@ fun LiveScreen(
                         transcript = transcript,
                         review = review,
                         listening = listen.active,
+                        pace = pace,
                         attendees = attendees,
                         onRename = { from, to -> app.scope.launch { engine.renameSpeaker(sessionId, from, to) } },
                         onRelabel = { id, to -> app.scope.launch { engine.relabelLine(id, sessionId, to) } },
                         onEditWords = { id, words -> app.scope.launch { engine.editLine(id, sessionId, words) } },
                     )
-                    else -> ChatPage(qa = qa, pending = pendingQuestion, error = qaError)
+                    else -> ChatPage(
+                        qa = qa, pending = pendingQuestion, error = qaError,
+                        // Record only asks no AI, so the page says where the typed text went instead of staying blank.
+                        notice = if (pace == Pace.RECORD_ONLY) {
+                            (if (replyStrip != null) "Saved as a note on the Transcript page. " else "") +
+                                "Claude is off in Record only, so what you type here is kept as a note. To ask a question, tap the type at the top and switch the pace."
+                        } else null,
+                    )
                 }
             }
         }
@@ -384,21 +419,30 @@ fun LiveScreen(
                     CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.dp)
                     Spacer(Modifier.width(16.dp))
                     Text(
-                        if (listen.draining && listen.backlog > 0) {
-                            "Transcribing the last of the audio (${listen.backlog} ${if (listen.backlog == 1) "piece" else "pieces"} to go). Nothing is lost: the full recording is already saved."
-                        } else "Doing a last check of your ledger. This can take up to a minute."
+                        when {
+                            listen.draining && listen.backlog > 0 ->
+                                "Transcribing the last of the audio (${listen.backlog} ${if (listen.backlog == 1) "piece" else "pieces"} to go). Nothing is lost: the full recording is already saved."
+                            pace == Pace.RECORD_ONLY -> "Saving the recording."
+                            pace == Pace.ON_DEMAND ->
+                                "Claude is reading what it has not read yet and writing the wrap-up" +
+                                    (state.catchUp?.let { " ($it)" } ?: "") + ". A long meeting takes a few minutes. Finish now keeps what is written so far; the summary can do the rest."
+                            else -> "Doing a last check of your ledger. This can take up to a minute."
+                        }
                     )
                 }
             },
             confirmButton = {
-                // Only while audio is still being transcribed; the ledger check has its own short time limit.
+                // While audio is still being transcribed, and during a long wrap-up. The short Live check has its own time limit.
                 if (listen.draining) TextButton(onClick = { app.listener.finishNow() }) { Text("Finish now") }
+                else if (pace == Pace.ON_DEMAND) TextButton(onClick = { engine.finishNow() }) { Text("Finish now") }
             },
         )
     } else if (showType) {
         TypeDialog(
             current = session?.vibe.orEmpty(),
+            pace = if (session?.captureMode == CaptureMode.CHUNK) pace else null,
             onPick = { picked -> showType = false; app.scope.launch { engine.setType(sessionId, picked) } },
+            onPace = { picked -> showType = false; app.scope.launch { app.setPace(sessionId, picked) } },
             onDismiss = { showType = false },
         )
     } else if (showFinish) {
@@ -415,7 +459,15 @@ fun LiveScreen(
             title = { Text("Finish this meeting?") },
             text = {
                 Column {
-                    Text("QuickCue transcribes the last of the audio, does one last check of your ledger, then saves the meeting.")
+                    Text(
+                        when {
+                            session?.captureMode != CaptureMode.CHUNK || pace == Pace.LIVE ->
+                                "QuickCue transcribes the last of the audio, does one last check of your ledger, then saves the meeting."
+                            pace == Pace.ON_DEMAND ->
+                                "QuickCue transcribes the last of the audio, has Claude write the wrap-up from what it has not read yet, then saves the meeting."
+                            else -> "QuickCue saves the recording. Record only is on, so nothing is transcribed or sent to Claude."
+                        }
+                    )
                     if (namesRecording) {
                         Spacer(Modifier.height(16.dp))
                         OutlinedTextField(
@@ -498,6 +550,8 @@ private fun LiveTopBar(
     onToggleXl: () -> Unit,
     onFinish: () -> Unit,
     type: String,
+    /** Null when the meeting has no recording to pace. */
+    pace: String?,
     onType: () -> Unit,
     page: Int,
     reviewCount: Int,
@@ -506,40 +560,70 @@ private fun LiveTopBar(
     BoxWithConstraints(Modifier.fillMaxWidth().statusBarsPadding()) {
         // On a wide screen the tabs share the top row, which leaves more height for the cards.
         val wide = maxWidth >= 600.dp
+        // A narrow phone, or a large display-size setting: the bar tightens its gaps so everything still fits.
+        val compact = maxWidth < 400.dp
         Column {
             Row(
-                Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp, top = 4.dp, bottom = 4.dp),
+                Modifier.fillMaxWidth().padding(start = if (compact) 12.dp else 16.dp, end = 8.dp, top = 4.dp, bottom = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(elapsed, style = MonoLabel.copy(fontSize = 16.sp), color = MaterialTheme.colorScheme.onBackground)
-                Spacer(Modifier.width(8.dp))
+                Text(
+                    // Past the hour the clock gains two characters. A narrow screen has no room for them, so it
+                    // drops the seconds instead: "1h23".
+                    if (compact && elapsed.count { it == ':' } == 2) elapsed.substringBeforeLast(':').replace(':', 'h') else elapsed,
+                    style = MonoLabel.copy(fontSize = 16.sp),
+                    color = MaterialTheme.colorScheme.onBackground,
+                    maxLines = 1, softWrap = false,
+                )
+                Spacer(Modifier.width(if (compact) 4.dp else 8.dp))
                 Box(Modifier.size(18.dp), contentAlignment = Alignment.Center) {
                     if (syncing) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = LocalSignals.current.ask)
                     else Box(Modifier.size(8.dp).background(LocalSignals.current.truth, CircleShape))
                 }
-                // The pill doubles as the mic switch: tap to pause listening, tap again to resume.
-                Box(
-                    Modifier
-                        .heightIn(min = 48.dp)
-                        .then(if (pill.tappable) Modifier.clickable(onClickLabel = "Pause or resume listening", onClick = onMic) else Modifier)
-                        .padding(horizontal = 6.dp),
-                    contentAlignment = Alignment.Center,
-                ) { Pill(pill.label, pill.color()) }
-                if (wide) LiveTabs(page, reviewCount, onPage, Modifier.weight(1f).padding(horizontal = 8.dp)) else Spacer(Modifier.weight(1f))
-                // The meeting type, as a four-letter code to fit the bar. Tap to switch it mid-meeting.
+                // Everything else in the bar is measured first and this middle part takes what is left, so
+                // when space runs out it is the mic pill that gives, never the Finish button.
+                Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
+                    // The pill doubles as the mic switch: tap to pause listening, tap again to resume.
+                    Box(
+                        Modifier
+                            .heightIn(min = 48.dp)
+                            .then(if (pill.tappable) Modifier.clickable(onClickLabel = "Pause or resume listening", onClick = onMic) else Modifier)
+                            .padding(horizontal = if (compact) 4.dp else 6.dp),
+                        contentAlignment = Alignment.Center,
+                    ) { Pill(pill.label, pill.color()) }
+                    if (wide) LiveTabs(page, reviewCount, onPage, Modifier.weight(1f).padding(horizontal = 8.dp))
+                }
+                // The meeting type as a four-letter code to fit the bar, with the pace under it. Tap to switch either mid-meeting.
                 if (type.isNotEmpty()) {
                     TextButton(
                         onClick = onType,
-                        contentPadding = PaddingValues(horizontal = 8.dp),
-                        modifier = Modifier.semantics { contentDescription = "Meeting type: ${Vibe.label(type)}. Tap to change." },
+                        contentPadding = PaddingValues(horizontal = 4.dp),
+                        modifier = Modifier.semantics {
+                            contentDescription = "Meeting type: ${Vibe.label(type)}." +
+                                (pace?.let { " Pace: ${Pace.label(it)}." } ?: "") + " Tap to change."
+                        },
                     ) {
-                        Text(typeCode(type), style = MonoLabel.copy(fontSize = 14.sp), color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Text(typeCode(type), style = MonoLabel.copy(fontSize = 14.sp), color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, softWrap = false)
+                            if (pace != null) {
+                                Text(
+                                    Pace.code(pace),
+                                    style = MonoLabel.copy(fontSize = 10.sp, lineHeight = 12.sp, letterSpacing = if (compact) 0.sp else 0.5.sp),
+                                    // Anything but Live is worth a glance: it explains why the cards are quiet.
+                                    color = if (pace == Pace.LIVE) LocalSignals.current.muted else LocalSignals.current.ask,
+                                    maxLines = 1, softWrap = false,
+                                )
+                            }
+                        }
                     }
                 }
-                TextButton(onClick = onToggleXl, contentPadding = PaddingValues(horizontal = 8.dp)) {
-                    Text("XL", style = MonoLabel.copy(fontSize = 14.sp), color = if (xl) LocalSignals.current.ask else MaterialTheme.colorScheme.onSurfaceVariant)
+                // 48dp is the smallest comfortable touch target; the default button would be wider than "XL" needs.
+                TextButton(onClick = onToggleXl, contentPadding = PaddingValues(0.dp), modifier = Modifier.width(48.dp)) {
+                    Text("XL", style = MonoLabel.copy(fontSize = 14.sp), color = if (xl) LocalSignals.current.ask else MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, softWrap = false)
                 }
-                FilledTonalButton(onClick = onFinish, contentPadding = PaddingValues(horizontal = 16.dp)) { Text("Finish") }
+                FilledTonalButton(onClick = onFinish, contentPadding = PaddingValues(horizontal = if (compact) 12.dp else 16.dp)) {
+                    Text("Finish", maxLines = 1, softWrap = false)
+                }
             }
             if (!wide) LiveTabs(page, reviewCount, onPage, Modifier.fillMaxWidth().padding(horizontal = 8.dp))
             // Audio level: a thin bar that breathes with the room, so a glance confirms the mic is hearing.
@@ -651,6 +735,9 @@ private fun AskCard(
     syncing: Boolean,
     hasTranscript: Boolean,
     listening: Boolean,
+    pace: String,
+    /** While a long stretch is read in parts, which part, such as "part 2 of 4". */
+    progress: String?,
     onAsked: (SignalItem) -> Unit,
     onRefresh: () -> Unit,
 ) {
@@ -658,13 +745,28 @@ private fun AskCard(
     CueCard {
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.heightIn(min = 40.dp)) {
             CardLabel("ASK THIS NEXT", accent, Modifier.weight(1f))
-            IconButton(onClick = onRefresh, enabled = !syncing && hasTranscript) {
+            // On demand the button is the whole point, so it also works before the first line is in: it fetches the audio so far.
+            val canAsk = when (pace) {
+                Pace.RECORD_ONLY -> false
+                Pace.ON_DEMAND -> hasTranscript || listening
+                else -> hasTranscript
+            }
+            IconButton(onClick = onRefresh, enabled = !syncing && canAsk) {
                 Icon(Icons.Filled.Refresh, contentDescription = "Refresh questions")
             }
         }
-        if (asks.isEmpty()) {
+        if (pace == Pace.RECORD_ONLY) {
+            Text(
+                "Record only: the recording is being saved and nothing is sent to Gemini or Claude. Tap the type at the top to change the pace.",
+                style = text.small,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        } else if (asks.isEmpty() || (pace == Pace.ON_DEMAND && syncing)) {
             Text(
                 when {
+                    syncing && progress != null -> "Catching up on a long stretch ($progress)…"
+                    pace == Pace.ON_DEMAND && syncing -> "Catching up on what was said…"
+                    pace == Pace.ON_DEMAND -> "On demand: Claude waits until you ask. Tap refresh for questions on where things stand, or ask in Chat."
                     !hasTranscript && listening -> "Listening. Your first questions appear after the first stretch of conversation."
                     !hasTranscript -> "Open Transcript and add a note about what's being said. Your first questions appear a few seconds later."
                     syncing -> "Thinking…"
@@ -673,7 +775,8 @@ private fun AskCard(
                 style = text.small,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-        } else {
+        }
+        if (pace != Pace.RECORD_ONLY && asks.isNotEmpty()) {
             asks.forEach { ask ->
                 Column(
                     Modifier
@@ -694,14 +797,22 @@ private fun AskCard(
 }
 
 @Composable
-private fun WatchCard(alerts: List<SignalItem>, settled: List<SignalItem>, text: CueText, onDismiss: (SignalItem) -> Unit) {
+private fun WatchCard(alerts: List<SignalItem>, settled: List<SignalItem>, text: CueText, pace: String, onDismiss: (SignalItem) -> Unit) {
     val accent = LocalSignals.current.watch
     if (alerts.isEmpty()) {
         CueCard {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 CardLabel("WATCH OUT", LocalSignals.current.muted)
                 Spacer(Modifier.width(12.dp))
-                Text("All clear", style = text.small, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(
+                    // "All clear" would be a promise nobody is keeping when Claude is not reading along.
+                    when (pace) {
+                        Pace.ON_DEMAND -> "Checked when you refresh"
+                        Pace.RECORD_ONLY -> "Off"
+                        else -> "All clear"
+                    },
+                    style = text.small, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
             SettledLine(settled)
         }
@@ -773,13 +884,15 @@ internal fun typeCode(vibe: String) = when (Vibe.normalize(vibe)) {
 
 /** Switches the meeting type mid-meeting. Auto is offered too, for handing the call back to QuickCue. */
 @Composable
-private fun TypeDialog(current: String, onPick: (String) -> Unit, onDismiss: () -> Unit) {
+private fun TypeDialog(current: String, pace: String?, onPick: (String) -> Unit, onPace: (String) -> Unit, onDismiss: () -> Unit) {
     val now = Vibe.normalize(current)
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Meeting type") },
+        title = { Text(if (pace == null) "Meeting type" else "Type and pace") },
         text = {
-            Column {
+            // Seven choices with their one-line notes do not fit a short screen, so the list scrolls.
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                if (pace != null) Text("TYPE", style = MonoLabel, color = LocalSignals.current.muted)
                 (Vibe.all + Vibe.AUTO).forEach { v ->
                     Row(
                         Modifier
@@ -803,6 +916,33 @@ private fun TypeDialog(current: String, onPick: (String) -> Unit, onDismiss: () 
                     style = MaterialTheme.typography.bodySmall,
                     color = LocalSignals.current.muted,
                 )
+                if (pace != null) {
+                    Spacer(Modifier.height(16.dp))
+                    Text("PACE", style = MonoLabel, color = LocalSignals.current.muted)
+                    Pace.all.forEach { p ->
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .selectable(selected = p == pace, role = Role.RadioButton, onClick = { onPace(p) })
+                                .heightIn(min = 56.dp)
+                                .padding(vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            RadioButton(selected = p == pace, onClick = null)
+                            Spacer(Modifier.width(12.dp))
+                            Column {
+                                Text(Pace.label(p), style = MaterialTheme.typography.titleMedium)
+                                Text(Pace.blurb(p), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        "The recording carries on whatever you pick. Audio recorded during Record only stays untranscribed.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = LocalSignals.current.muted,
+                    )
+                }
             }
         },
         confirmButton = { TextButton(onClick = onDismiss) { Text("Close") } },
@@ -810,14 +950,18 @@ private fun TypeDialog(current: String, onPick: (String) -> Unit, onDismiss: () 
 }
 
 @Composable
-private fun TruthCard(ledger: List<LiveTruthItem>, text: CueText, vibe: String, onEdit: (LiveTruthItem) -> Unit) {
+private fun TruthCard(ledger: List<LiveTruthItem>, text: CueText, vibe: String, pace: String, onEdit: (LiveTruthItem) -> Unit) {
     val accent = LocalSignals.current.truth
     CueCard {
         CardLabel("LIVE TRUTH", accent)
         if (ledger.isEmpty()) {
             Spacer(Modifier.height(8.dp))
             Text(
-                "Decisions and promises appear here as they're made, and update if someone changes their mind.",
+                when (pace) {
+                    Pace.ON_DEMAND -> "Decisions and promises are written here when you refresh, and in the wrap-up when you finish."
+                    Pace.RECORD_ONLY -> "Nothing is written here in Record only."
+                    else -> "Decisions and promises appear here as they're made, and update if someone changes their mind."
+                },
                 style = text.small,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -964,6 +1108,7 @@ private fun TranscriptPage(
     transcript: List<TranscriptSegment>,
     review: ReviewItems,
     listening: Boolean,
+    pace: String,
     attendees: List<String>,
     onRename: (from: String, to: String) -> Unit,
     onRelabel: (segmentId: Long, to: String) -> Unit,
@@ -1017,8 +1162,12 @@ private fun TranscriptPage(
         }
         if (transcript.isEmpty()) {
             Text(
-                if (listening) "Listening. Lines appear here after the first stretch of conversation."
-                else "Nothing yet. Type or paste what's being said below. Each note updates your cards.",
+                when {
+                    pace == Pace.RECORD_ONLY -> "Record only: this recording is not being transcribed. Notes you type below are kept with the meeting."
+                    listening && pace == Pace.ON_DEMAND -> "Listening. On demand sends longer pieces, so lines appear here every minute or two."
+                    listening -> "Listening. Lines appear here after the first stretch of conversation."
+                    else -> "Nothing yet. Type or paste what's being said below. Each note updates your cards."
+                },
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -1151,9 +1300,9 @@ internal fun EditorDialog(content: @Composable () -> Unit) {
  * and corrections, each with what the agent did about it.
  */
 @Composable
-private fun ChatPage(qa: List<PrivateQaEntry>, pending: String?, error: String?) {
+private fun ChatPage(qa: List<PrivateQaEntry>, pending: String?, error: String?, notice: String? = null) {
     val listState = rememberLazyListState()
-    LaunchedEffect(qa.size, pending) {
+    LaunchedEffect(qa.size, pending, notice) {
         val count = listState.layoutInfo.totalItemsCount
         if (count > 0) listState.scrollToItem(count - 1)
     }
@@ -1161,15 +1310,19 @@ private fun ChatPage(qa: List<PrivateQaEntry>, pending: String?, error: String?)
         Column(Modifier.fillMaxSize().padding(horizontal = 20.dp, vertical = 12.dp)) {
             Text("Your private line to the meeting agent", style = MaterialTheme.typography.titleMedium)
             Spacer(Modifier.height(8.dp))
-            listOf(
-                "Ask anything" to "What did Dana commit to?",
-                "Save a note to self" to "Note: send Dana the revised deck.",
-                "Correct the transcript" to "Speaker 2 is Dana. It's Kestrel, not Castro.",
-                "Steer the cues" to "Skip these questions. Focus on the timeline.",
-            ).forEach { (what, example) ->
-                Spacer(Modifier.height(10.dp))
-                Text(what, style = MaterialTheme.typography.labelLarge, color = LocalSignals.current.ask)
-                Text("\u201C$example\u201D", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            if (notice != null) {
+                Text(notice, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            } else {
+                listOf(
+                    "Ask anything" to "What did Dana commit to?",
+                    "Save a note to self" to "Note: send Dana the revised deck.",
+                    "Correct the transcript" to "Speaker 2 is Dana. It's Kestrel, not Castro.",
+                    "Steer the cues" to "Skip these questions. Focus on the timeline.",
+                ).forEach { (what, example) ->
+                    Spacer(Modifier.height(10.dp))
+                    Text(what, style = MaterialTheme.typography.labelLarge, color = LocalSignals.current.ask)
+                    Text("\u201C$example\u201D", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
             }
         }
         return
@@ -1205,6 +1358,11 @@ private fun ChatPage(qa: List<PrivateQaEntry>, pending: String?, error: String?)
         } else if (error != null) {
             item(key = "error") {
                 Text(error, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(vertical = 8.dp))
+            }
+        }
+        if (notice != null) {
+            item(key = "notice") {
+                Text(notice, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(vertical = 8.dp))
             }
         }
     }

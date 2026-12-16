@@ -34,6 +34,19 @@ class ClaudeClient(
         .callTimeout(90, TimeUnit.SECONDS)
         .build()
 
+    /**
+     * For a request that carries a long stretch of conversation: an on-demand refresh or wrap-up reads up to
+     * half an hour of talk at once, and a question late in a long meeting sends all of it. The answer is not
+     * streamed, so it simply needs longer to arrive. A live cue update stays on the short limit, where
+     * failing fast and trying again with the next piece is the better outcome.
+     */
+    private val patientHttp = this.http.newBuilder()
+        .readTimeout(165, TimeUnit.SECONDS)
+        .callTimeout(170, TimeUnit.SECONDS)
+        .build()
+
+    private fun clientFor(user: String) = if (user.length > LONG_REQUEST_CHARS) patientHttp else http
+
     override suspend fun sync(model: String, system: String, user: String): StrategyUpdate =
         Strategist.parseUpdate(structured(model, system, user, Strategist.updateSchema, maxTokens = 8000))
 
@@ -44,11 +57,11 @@ class ClaudeClient(
                 put("schema", schema)
             }
         }
-        return send(model, body)
+        return send(model, body, clientFor(user))
     }
 
     override suspend fun ask(model: String, system: String, user: String): String =
-        send(model, messageBody(model, system, user, maxTokens = 4000) {}).trim()
+        send(model, messageBody(model, system, user, maxTokens = 4000) {}, clientFor(user)).trim()
 
     override suspend fun test(model: String): String {
         val key = keyProvider() ?: throw AiError.MissingKey()
@@ -98,7 +111,7 @@ class ClaudeClient(
         if (supportsFallbacks(model)) put("fallbacks", "default")
     }
 
-    private suspend fun send(model: String, body: JsonObject): String {
+    private suspend fun send(model: String, body: JsonObject, http: OkHttpClient): String {
         val key = keyProvider() ?: throw AiError.MissingKey()
         val builder = Request.Builder()
             .url("$baseUrl/v1/messages")
@@ -159,6 +172,8 @@ class ClaudeClient(
         const val API_VERSION = "2026-10-21"
         const val FALLBACK_BETA = "server-side-fallback-2026-07-01"
         private val JSON_TYPE = "application/json".toMediaType()
+        /** A live cue update stays under this (12,000 characters of context plus one piece of audio); a catch-up goes over it. */
+        const val LONG_REQUEST_CHARS = 20_000
 
         /**
          * Models whose safety checks can decline a request and that accept the server-side

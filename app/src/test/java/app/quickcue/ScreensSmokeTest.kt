@@ -23,6 +23,9 @@ import app.quickcue.data.SignalItem
 import app.quickcue.data.Vibe
 import app.quickcue.data.TranscriptSegment
 import app.quickcue.data.CaptureMode
+import app.quickcue.data.ClaudeRouting
+import app.quickcue.data.ModelJob
+import app.quickcue.data.Pace
 import com.github.takahirom.roborazzi.captureRoboImage
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
@@ -496,6 +499,9 @@ class ScreensSmokeTest {
         assert(send.action == android.content.Intent.ACTION_SEND && send.type == "audio/mp4") { send }
         assert(stream.authority == "app.quickcue.files" && stream.lastPathSegment == "Rollout week 3.m4a") { stream }
         assert(send.flags and android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION != 0 && send.clipData != null) { send }
+        // The name handed over keeps its ending, so the app receiving it (Drive, for one) stores a file that opens as audio.
+        assert(send.getStringExtra(android.content.Intent.EXTRA_SUBJECT) == "Rollout week 3.m4a") { send.extras.toString() }
+        assert(send.getStringExtra(android.content.Intent.EXTRA_TITLE) == "Rollout week 3.m4a") { send.extras.toString() }
 
         // The email keeps the goals out unless private notes are ticked, and says how much audio there is.
         rule.onNodeWithText("Email").performClick()
@@ -584,5 +590,163 @@ class ScreensSmokeTest {
         waitFor("Send the revised rollout deck and the budget")
         val row = runBlocking { app.db.dao().ledgerOnce(id) }.single { it.stableKey == "deck" }
         assert(row.text == "Send the revised rollout deck and the budget" && row.isCompleted) { row }
+    }
+
+    // ---- Paces and model picks ----
+
+    /** A microphone in a silent room, running a few times faster than real time. */
+    @Suppress("DEPRECATION")
+    private fun silentMic() = org.robolectric.shadows.ShadowAudioRecord.setSource(
+        object : org.robolectric.shadows.ShadowAudioRecord.AudioRecordSource {
+            override fun readInByteArray(audioData: ByteArray, offsetInBytes: Int, sizeInBytes: Int, blocking: Boolean): Int {
+                Thread.sleep(20)
+                java.util.Arrays.fill(audioData, offsetInBytes, offsetInBytes + sizeInBytes, 0)
+                return sizeInBytes
+            }
+        }
+    )
+
+    @Test
+    @Config(qualifiers = "w412dp-h915dp-night-xxhdpi")
+    fun recordOnlyStartsWithoutAGeminiKeyAndThePaceIsSwitchedLive() {
+        useStandInFolder()
+        silentMic()
+        runBlocking { app.prefs.setCaptureMode(CaptureMode.CHUNK) }
+        org.robolectric.Shadows.shadowOf(app).grantPermissions(android.Manifest.permission.RECORD_AUDIO, android.Manifest.permission.POST_NOTIFICATIONS)
+        waitFor("Quick start")
+        rule.onNodeWithText("Claude \u00b7 smart picks (a model per job)").performScrollTo().assertExists()
+
+        // Desk audio offers a pace. A work meeting starts Live; a personal note starts On demand.
+        rule.onNodeWithText("Pace").performScrollTo().assertExists()
+        rule.onNodeWithText("Cues update after every piece of audio", substring = true).assertExists()
+        rule.onNodeWithText("Add Gemini key to start").performScrollTo().assertExists()
+        rule.onNodeWithText("Personal").performScrollTo().performClick()
+        waitFor("Records and transcribes in longer pieces")
+        shot("25-launchpad-pace-on-demand")
+
+        // Record only sends nothing to Gemini, so it starts without a key. A pace picked by hand stays when the type changes.
+        rule.onNodeWithText("Record only").performScrollTo().performClick()
+        waitFor("Just the recording and its copy in your folder")
+        rule.onNodeWithText("Project").performScrollTo().performClick()
+        waitFor("Work on a specific project")
+        rule.onNodeWithText("Start recording").performScrollTo().assertExists()
+        shot("26-launchpad-record-only")
+        rule.onNodeWithText("Start recording").performClick()
+
+        waitFor("REC ONLY")
+        val dao = app.db.dao()
+        val session = runBlocking { dao.activeSession().first() }!!
+        assert(session.pace == Pace.RECORD_ONLY && session.captureMode == CaptureMode.CHUNK && session.vibe == Vibe.PROJECT_DELIVERY) { session }
+        rule.onNodeWithText("Record only: the recording is being saved", substring = true).assertExists()
+        rule.onNodeWithText("Nothing is written here in Record only.").performScrollTo().assertExists()
+        shot("27-live-record-only")
+        // The recording is running and nothing is waiting to be sent anywhere.
+        val wav = app.listener.recordingFile(session.id)
+        rule.waitUntil(5000) { wav.length() > Wav.HEADER_BYTES + 5 * Pcm.BYTES_PER_SECOND }
+        assert(app.listener.state.value.let { it.recording && it.backlog == 0 && it.problem == null }) { app.listener.state.value }
+
+        // Typing in Chat keeps the text as a note and says so, on the page the user is on.
+        rule.onNodeWithText("Chat").performClick()
+        waitFor("Claude is off in Record only")
+        rule.onNode(hasSetTextAction() and androidx.compose.ui.test.hasText("Note to self (Claude is off)")).performTextInput("ask Dana about the pilot sites")
+        rule.onNodeWithContentDescription("Send").performClick()
+        waitFor("Saved as a note on the Transcript page.")
+        rule.waitUntil(5000) { runBlocking { dao.transcriptOnce(session.id) }.any { it.text == "ask Dana about the pilot sites" } }
+        assert(runBlocking { dao.qaOnce(session.id) }.isEmpty())
+        shot("28-chat-record-only")
+        rule.onNodeWithText("Transcript").performClick()
+        waitFor("ask Dana about the pilot sites")
+
+        // The pace is switched from the same place as the type, and the recording carries on.
+        rule.onNodeWithText("Cues").performClick()
+        waitFor("REC ONLY")
+        rule.onNodeWithText("REC ONLY").performClick()
+        waitFor("Type and pace")
+        rule.onNodeWithText("On demand").performScrollTo().assertExists()
+        shot("29-type-and-pace-dialog")
+        rule.onNodeWithText("On demand").performClick()
+        waitFor("ON DEMAND")
+        rule.waitUntil(5000) { runBlocking { dao.sessionOnce(session.id) }!!.pace == Pace.ON_DEMAND }
+        waitFor("On demand: Claude waits until you ask")
+        rule.onNodeWithText("Checked when you refresh").performScrollTo().assertExists()
+        rule.onNodeWithText("Decisions and promises are written here when you refresh", substring = true).performScrollTo().assertExists()
+        shot("30-live-on-demand")
+        assert(app.listener.state.value.recording) { app.listener.state.value }
+
+        // Finish says what an on-demand meeting does at the end. With no Claude key the wrap-up cannot be
+        // written, so the meeting is saved anyway and the summary offers to run it.
+        rule.onNodeWithText("Finish").performClick()
+        waitFor("has Claude write the wrap-up from what it has not read yet")
+        shot("31-finish-on-demand")
+        rule.onAllNodesWithText("Finish")[1].performClick()
+        waitFor("Meeting saved")
+        waitFor("Project \u00b7")
+        rule.onNodeWithText("\u00b7 On demand", substring = true).assertExists()
+        waitFor("Claude has not read 1 line of this meeting, which ran on demand")
+        rule.onNodeWithText("Run wrap-up").performScrollTo().assertExists()
+        shot("32-summary-wrap-up-offer")
+        rule.onNodeWithText("Run wrap-up").performClick()
+        waitFor("Add your Claude API key in Settings")
+        rule.onNodeWithText("Run wrap-up").assertExists()               // still there to try again
+        // The whole recording was kept across both paces and copied out under the default name.
+        rule.waitUntil(5000) { copied.isNotEmpty() }
+        assert(copied.single().mime == "audio/mp4") { copied }
+        assert(!app.listener.state.value.recording)
+    }
+
+    @Test
+    @Config(qualifiers = "w360dp-h740dp-night-xxhdpi")
+    fun thePaceFitsTheTopBarOnANarrowPhone() {
+        val id = runBlocking {
+            val id = app.engine.startSession(Vibe.PROFESSIONAL, newBrief, CaptureMode.CHUNK, Pace.ON_DEMAND)
+            app.engine.addTranscript(id, listOf("Dana: The pilot sites are confirmed.", "Sam: Budget is signed."))
+            id
+        }
+        waitFor("MEETING IN PROGRESS")
+        rule.onNodeWithText("MEETING IN PROGRESS").performScrollTo().performClick()
+        waitFor("ON DEMAND")
+        rule.onNodeWithText("PROF").assertExists()
+        /** The bar's widest state must leave Finish whole: one line of text, not a column of letters. */
+        fun finishIsWhole() = rule.onNodeWithText("Finish").fetchSemanticsNode().boundsInRoot.let { it.width > it.height * 1.5f }
+        assert(finishIsWhole()) { rule.onNodeWithText("Finish").fetchSemanticsNode().boundsInRoot }
+        rule.onNodeWithText("MIC OFF").assertExists()
+        shot("33-live-on-demand-narrow")
+        // A long session: past the hour a narrow screen shows hours and minutes, so the bar keeps its width.
+        runBlocking { app.db.dao().let { dao -> dao.updateSession(dao.sessionOnce(id)!!.copy(startedAt = System.currentTimeMillis() - 5_025_000)) } }
+        rule.waitUntil(5000) { rule.onAllNodesWithText("1h23").fetchSemanticsNodes().isNotEmpty() }
+        assert(finishIsWhole()) { rule.onNodeWithText("Finish").fetchSemanticsNode().boundsInRoot }
+        rule.onNodeWithText("ON DEMAND").assertExists()
+        shot("33b-live-on-demand-narrow-long")
+        // Nothing was sent to Claude for the two lines: they wait until the user asks.
+        assert(runBlocking { app.db.dao().transcriptOnce(id) }.none { it.isSynced })
+        assert(app.engine.state.value.banner == null) { app.engine.state.value }
+        runBlocking { app.finishMeeting(id) }
+    }
+
+    @Test
+    @Config(qualifiers = "w412dp-h915dp-night-xxhdpi")
+    fun settingsOfferSmartModelPicksAndLongerMeetings() {
+        waitFor("Quick start")
+        rule.onNodeWithContentDescription("Settings").performClick()
+        waitFor("Test Claude")
+        // Smart picks are the default, and there is no model to choose while they are on.
+        rule.onNodeWithText("Model picks").performScrollTo().assertExists()
+        rule.onNodeWithText("Speaker names run on Haiku 5.5", substring = true).assertExists()
+        rule.onAllNodesWithText("Claude model ID").assertCountEquals(0)
+        shot("34-settings-smart-picks")
+        rule.onNodeWithText("One model").performClick()
+        waitFor("Claude model ID")
+        assert(runBlocking { app.prefs.settings.first() }.let { it.claudeRouting == ClaudeRouting.SINGLE && it.claudeModelFor(ModelJob.NAMES) == it.claudeModel })
+        rule.onNodeWithText("Smart \u00b7 a model per job").performScrollTo().performClick()
+        waitFor("Speaker names run on Haiku 5.5")
+        assert(runBlocking { app.prefs.settings.first() }.claudeModelFor(ModelJob.NAMES) == "claude-haiku-5-5")
+
+        // A long in-person session can run past four hours.
+        rule.onNodeWithText("8 h").performScrollTo().performClick()
+        waitFor("A long recording takes space while it runs")
+        assert(runBlocking { app.prefs.settings.first() }.autoStopMaxMin == 480)
+        shot("35-settings-longest-meeting")
+        rule.onNodeWithText("4 h").performScrollTo().performClick()
+        rule.waitUntil(5000) { runBlocking { app.prefs.settings.first() }.autoStopMaxMin == 240 }
     }
 }

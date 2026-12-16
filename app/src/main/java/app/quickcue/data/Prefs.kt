@@ -41,9 +41,35 @@ object CaptureMode {
 }
 
 const val DEFAULT_CLAUDE_MODEL = "claude-opus-5-5"
+
+/** The three kinds of work Claude does in a meeting. Each can run on a different model. */
+enum class ModelJob {
+    /** The automatic cue update after each piece of audio in a Live meeting: frequent, short, well specified. */
+    CUES,
+    /** Re-reading who said what: simple, and the most frequent job after cues. */
+    NAMES,
+    /** Anything the user asked for: a Chat question, an on-demand refresh, the wrap-up at Finish. Rare, and where reasoning matters most. */
+    ASKED,
+}
+
+/** How Claude models are chosen. */
+object ClaudeRouting {
+    /** Each job goes to the cheapest model that does it well. */
+    const val SMART = "SMART"
+    /** Every job goes to the one model the user picked. */
+    const val SINGLE = "SINGLE"
+
+    const val NAMES_MODEL = "claude-haiku-5-5"
+    const val CUES_MODEL = "claude-sonnet-5-5"
+    const val ASKED_MODEL = "claude-opus-5-5"
+    val smartModels = listOf(NAMES_MODEL, CUES_MODEL, ASKED_MODEL)
+}
 const val DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
 
 data class Settings(
+    /** [ClaudeRouting.SMART] or [ClaudeRouting.SINGLE]. */
+    val claudeRouting: String = ClaudeRouting.SMART,
+    /** The model for everything when routing is SINGLE. */
     val claudeModel: String = DEFAULT_CLAUDE_MODEL,
     val hasClaudeKey: Boolean = false,
     val geminiModel: String = DEFAULT_GEMINI_MODEL,
@@ -71,7 +97,16 @@ data class Settings(
     val recordingFormat: String = "M4A",
     /** Copy each recording to the folder when its meeting ends. */
     val autoCopyRecording: Boolean = true,
-)
+) {
+    /** The Claude model a job runs on. Read per request, so a change in Settings applies mid-meeting. */
+    fun claudeModelFor(job: ModelJob): String =
+        if (claudeRouting == ClaudeRouting.SINGLE) claudeModel
+        else when (job) {
+            ModelJob.NAMES -> ClaudeRouting.NAMES_MODEL
+            ModelJob.CUES -> ClaudeRouting.CUES_MODEL
+            ModelJob.ASKED -> ClaudeRouting.ASKED_MODEL
+        }
+}
 
 /** Encrypts small secrets with an AES-256-GCM key that never leaves the Android Keystore. */
 class KeyVault {
@@ -116,6 +151,7 @@ class KeyVault {
 class Prefs(private val context: Context, private val vault: KeyVault = KeyVault()) {
     private val claudeKeyEnc = stringPreferencesKey("claude_key_enc")
     private val claudeModel = stringPreferencesKey("claude_model")
+    private val claudeRouting = stringPreferencesKey("claude_routing")
     private val geminiKeyEnc = stringPreferencesKey("gemini_key_enc")
     private val geminiModel = stringPreferencesKey("gemini_model")
     private val geminiThinking = stringPreferencesKey("gemini_thinking")
@@ -134,6 +170,7 @@ class Prefs(private val context: Context, private val vault: KeyVault = KeyVault
 
     val settings: Flow<Settings> = context.dataStore.data.map { p ->
         Settings(
+            claudeRouting = if (p[claudeRouting] == ClaudeRouting.SINGLE) ClaudeRouting.SINGLE else ClaudeRouting.SMART,
             claudeModel = p[claudeModel]?.takeIf { it.isNotBlank() } ?: DEFAULT_CLAUDE_MODEL,
             hasClaudeKey = !p[claudeKeyEnc].isNullOrEmpty(),
             geminiModel = p[geminiModel]?.takeIf { it.isNotBlank() } ?: DEFAULT_GEMINI_MODEL,
@@ -179,6 +216,7 @@ class Prefs(private val context: Context, private val vault: KeyVault = KeyVault
     suspend fun setCaptureMode(mode: String) = context.dataStore.edit { it[captureMode] = mode }
     suspend fun setChunkSeconds(seconds: Int) = context.dataStore.edit { it[chunkSeconds] = seconds }
     suspend fun setClaudeModel(model: String) = context.dataStore.edit { it[claudeModel] = model.trim() }
+    suspend fun setClaudeRouting(routing: String) = context.dataStore.edit { it[claudeRouting] = routing }
     suspend fun setThemeMode(mode: String) = context.dataStore.edit { it[themeMode] = mode }
     suspend fun setXlText(on: Boolean) = context.dataStore.edit { it[xlText] = on }
     suspend fun setKeepScreenOn(on: Boolean) = context.dataStore.edit { it[keepScreenOn] = on }

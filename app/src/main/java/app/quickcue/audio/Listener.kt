@@ -16,6 +16,7 @@ import app.quickcue.ai.TranscribeRequest
 import app.quickcue.ai.Unclear
 import app.quickcue.ai.Transcriber
 import app.quickcue.data.CaptureMode
+import app.quickcue.data.Pace
 import app.quickcue.data.QuickCueDao
 import app.quickcue.data.Vibe
 import kotlinx.coroutines.CompletableDeferred
@@ -27,6 +28,7 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -68,6 +70,10 @@ private class Piece(val from: Long, val to: Long)
  * into pieces at natural pauses and has each piece transcribed in order. In live-captions mode it
  * hands the microphone to Android's speech recognizer instead.
  *
+ * The meeting's [Pace] decides what happens to the pieces: Live sends short ones as they end, On
+ * demand sends longer ones (fewer requests, and each repeats less context), and Record only sends
+ * none. The recording is the same at every pace.
+ *
  * Lives for the whole app process. [MicService] keeps that process alive with the screen off.
  */
 class Listener(
@@ -97,6 +103,12 @@ class Listener(
     private var skipDrain: CompletableDeferred<Unit>? = null
     /** When speech was last heard, on [clock]. */
     @Volatile private var lastSoundAt = 0L
+    /** The pace of the meeting being recorded. Read by the recording loop on every piece. */
+    @Volatile private var pace = Pace.LIVE
+    /** Target piece length for that pace, in seconds. */
+    @Volatile private var pieceSeconds = 25
+    /** Set by [catchUp] to end the current piece at once. */
+    @Volatile private var cutNow = false
 
     fun hasMicPermission() =
         ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
@@ -116,6 +128,9 @@ class Listener(
             return
         }
         _state.value = ListenState(sessionId, mode, active = true, recording = mode == CaptureMode.CHUNK)
+        pace = Pace.normalize(dao.sessionOnce(sessionId)?.pace.orEmpty())
+        pieceSeconds = secondsFor(pace)
+        cutNow = false
         MicService.start(context)
         lastSoundAt = clock()
         if (mode == CaptureMode.CHUNK) startChunking(sessionId) else startSpeech(sessionId)
@@ -187,11 +202,48 @@ class Listener(
     /** Gives up waiting for the last audio to be transcribed. The recording itself is already saved. */
     fun finishNow() { skipDrain?.complete(Unit) }
 
+    private suspend fun secondsFor(pace: String) =
+        if (pace == Pace.ON_DEMAND) ON_DEMAND_SECONDS else chunkSeconds().coerceIn(10, 60)
+
+    /**
+     * Applies a change of pace to the meeting being recorded. Recording never stops for it. Audio
+     * recorded while the pace was Record only stays untranscribed; transcription starts from the
+     * piece being recorded when the pace changes.
+     */
+    suspend fun setPace(sessionId: Long, newPace: String) {
+        if (_state.value.sessionId != sessionId) return
+        val p = Pace.normalize(newPace)
+        pieceSeconds = secondsFor(p)
+        pace = p
+    }
+
+    /**
+     * For an on-demand meeting, before the AI is asked something: ends the piece being recorded
+     * now and waits until everything recorded so far is in the transcript, so the answer covers
+     * the last minute too. Returns false when transcription could not catch up in [timeoutMs]
+     * (offline, or Gemini is slow); the caller then goes ahead with what there is.
+     */
+    suspend fun catchUp(sessionId: Long, timeoutMs: Long = CATCH_UP_MS): Boolean {
+        val now = _state.value
+        if (now.sessionId != sessionId || now.mode != CaptureMode.CHUNK || pace == Pace.RECORD_ONLY) return true
+        // Transcription is already stuck (offline, a key problem): waiting would only delay the answer.
+        if (now.problem != null) return false
+        return withTimeoutOrNull(timeoutMs) {
+            if (_state.value.recording) {
+                cutNow = true
+                // The recording loop reads the flag within one frame (100 ms) and queues the piece before clearing it.
+                while (cutNow && _state.value.recording) delay(20)
+                cutNow = false
+            }
+            state.first { it.backlog == 0 || it.sessionId != sessionId }
+            true
+        } ?: false
+    }
+
     // ---- Desk audio: record, cut into pieces, transcribe in order ----
 
     @SuppressLint("MissingPermission")   // checked in start()
     private suspend fun startChunking(sessionId: Long) {
-        val seconds = chunkSeconds().coerceIn(10, 60)
         val recording = try {
             withContext(io) { WavRecording(recordingFile(sessionId)) }
         } catch (e: Exception) {
@@ -221,16 +273,21 @@ class Listener(
         stopRequested = false
         worker = scope.launch { transcribeLoop(sessionId, recording, queue) }
         captureJob = scope.launch(io) {
-            val cutter = ChunkCutter(
-                minFrames = (seconds - 5) * 1000 / Pcm.FRAME_MS,
-                maxFrames = (seconds + 5) * 1000 / Pcm.FRAME_MS,
-            )
+            var seconds = pieceSeconds
+            fun minFrames(s: Int) = (s - 5) * 1000 / Pcm.FRAME_MS
+            fun maxFrames(s: Int) = (s + 5) * 1000 / Pcm.FRAME_MS
+            // A long piece is not ended by a breath: in an on-demand meeting only a real lull sends it early.
+            fun longPause(s: Int) = if (s >= ON_DEMAND_SECONDS) ON_DEMAND_LULL_FRAMES else ChunkCutter.LONG_PAUSE_FRAMES
+            val cutter = ChunkCutter(minFrames(seconds), maxFrames(seconds), longPauseFrames = longPause(seconds))
             val buffer = ByteArray(Pcm.FRAME_BYTES)
             var pieceStart = recording.dataBytes
+            var framesSinceHeader = 0
             fun cut(decision: ChunkCutter.Decision) {
                 val end = recording.dataBytes
                 recording.updateHeader()
-                if (decision == ChunkCutter.Decision.CUT_SEND && end > pieceStart) {
+                framesSinceHeader = 0
+                // Record only keeps the audio and sends nothing.
+                if (decision == ChunkCutter.Decision.CUT_SEND && end > pieceStart && pace != Pace.RECORD_ONLY) {
                     queue.trySend(Piece(pieceStart, end))
                     _state.update { it.copy(backlog = it.backlog + 1) }
                 }
@@ -254,9 +311,19 @@ class Listener(
                     recording.append(buffer, n)
                     val rms = Pcm.rms(buffer, n)
                     _state.update { it.copy(level = levelOf(rms, cutter.noiseFloor)) }
+                    // A change of pace changes the piece length without stopping the recording.
+                    if (seconds != pieceSeconds) { seconds = pieceSeconds; cutter.resize(minFrames(seconds), maxFrames(seconds), longPause(seconds)) }
                     val decision = cutter.onFrame(rms)
                     if (cutter.isSpeech(rms)) lastSoundAt = clock()
                     if (decision != ChunkCutter.Decision.CONTINUE) cut(decision)
+                    if (cutNow) {
+                        // Asked to send what there is now. Cleared only after the piece is queued, so the asker can wait on it.
+                        if (decision == ChunkCutter.Decision.CONTINUE) cutter.flush()?.let(::cut)
+                        cutNow = false
+                    }
+                    // Long pieces must not leave the file's header stale: keep it no more than a few seconds behind,
+                    // so the recording is playable to the end even if the app is killed mid-piece.
+                    if (++framesSinceHeader >= HEADER_EVERY_FRAMES) { recording.updateHeader(); framesSinceHeader = 0 }
                 }
             } catch (e: Exception) {
                 fail("Recording stopped unexpectedly. Tap the mic pill to start it again.")
@@ -374,6 +441,14 @@ class Listener(
     companion object {
         /** How long Finish waits for the last audio to be transcribed before giving up. */
         const val DRAIN_MS = 180_000L
+        /** Piece length for an on-demand meeting. Longer pieces mean fewer requests, each repeating less context. */
+        const val ON_DEMAND_SECONDS = 90
+        /** How long an on-demand question waits for the transcript to catch up before going ahead without the last audio. */
+        const val CATCH_UP_MS = 20_000L
+        /** In an on-demand meeting, this much quiet after speech sends the piece early: 10 seconds. */
+        const val ON_DEMAND_LULL_FRAMES = 100
+        /** The recording's header is rewritten at least this often (in 100 ms frames): every 5 seconds. */
+        const val HEADER_EVERY_FRAMES = 50
         /** Earlier audio replayed with each request so voices can be matched: at most 30 seconds. */
         const val CONTEXT_BYTES = 30L * Pcm.BYTES_PER_SECOND
         /** Pieces closer together than this are sent as one when catching up. */

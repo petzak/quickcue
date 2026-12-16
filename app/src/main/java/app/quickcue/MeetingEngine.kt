@@ -9,6 +9,8 @@ import app.quickcue.ai.metered
 import app.quickcue.ai.StrategistProvider
 import app.quickcue.ai.StrategyUpdate
 import app.quickcue.data.MeetingSession
+import app.quickcue.data.ModelJob
+import app.quickcue.data.Pace
 import app.quickcue.data.PrivateQaEntry
 import app.quickcue.data.Provider
 import app.quickcue.data.QuickCueDao
@@ -17,13 +19,16 @@ import app.quickcue.data.SignalItem
 import app.quickcue.data.SignalType
 import app.quickcue.data.TranscriptSegment
 import app.quickcue.data.Vibe
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
@@ -40,6 +45,8 @@ data class EngineState(
     val asking: Boolean = false,
     val banner: Banner? = null,
     val lastSyncAt: Long? = null,
+    /** While a long stretch is read in parts: which part is with the AI now, such as "part 2 of 4". */
+    val catchUp: String? = null,
 )
 
 /**
@@ -51,7 +58,8 @@ data class EngineState(
 class MeetingEngine(
     private val dao: QuickCueDao,
     private val provider: StrategistProvider,
-    private val model: suspend () -> String,
+    /** The model for each kind of work, read per request so a change in Settings applies mid-meeting. */
+    private val model: suspend (ModelJob) -> String,
     private val scope: CoroutineScope,
     private val now: () -> Long = System::currentTimeMillis,
     private val debounceMs: Long = 1500,
@@ -74,8 +82,10 @@ class MeetingEngine(
     private var lastReviewAt = 0L
     /** Speaker names the user replaced this meeting, so a check that started earlier can't bring one back. */
     private val renamed = mutableMapOf<String, String>()
+    /** Completed by [finishNow] to stop waiting for the wrap-up at Finish. */
+    private var skipWrapUp: CompletableDeferred<Unit>? = null
 
-    suspend fun startSession(vibe: String, brief: String, captureMode: String = "NOTES"): Long {
+    suspend fun startSession(vibe: String, brief: String, captureMode: String = "NOTES", pace: String = Pace.LIVE): Long {
         clearBanner()
         val started = now()
         val title = titlePrefix(vibe) + SimpleDateFormat("MMM d, h:mm a", Locale.getDefault()).format(Date(started))
@@ -83,25 +93,45 @@ class MeetingEngine(
             MeetingSession(
                 title = title, vibe = vibe, briefMarkdown = brief.trim(),
                 providerUsed = Provider.CLAUDE, captureMode = captureMode, startedAt = started,
+                pace = Pace.normalize(pace),
             )
         )
     }
 
     /**
-     * Changes the meeting type while it runs (or back to AUTO). What is on screen stays; a sync starts
-     * right away so the next cues follow the new type. Switching to Personal also stops sending About Me.
+     * Changes the meeting type while it runs (or back to AUTO). What is on screen stays; in a Live
+     * meeting a sync starts right away so the next cues follow the new type. Switching to Personal
+     * also stops sending About Me.
      */
     suspend fun setType(sessionId: Long, vibe: String) {
         val session = dao.sessionOnce(sessionId) ?: return
         if (session.vibe == vibe) return
         dao.updateSession(session.copy(vibe = vibe, title = retitle(session.title, vibe)))
-        if (session.status == SessionStatus.ACTIVE) {
+        if (session.status == SessionStatus.ACTIVE && Pace.normalize(session.pace) == Pace.LIVE) {
             pending?.cancel()
             scope.launch { sync(sessionId, force = true) }
         }
     }
 
-    /** Saves a typed or pasted note and schedules a sync shortly after, so quick bursts batch up. */
+    /**
+     * Changes the pace while the meeting runs. Going back to Live catches the cues up on whatever
+     * was said meanwhile; the other two paces simply stop the automatic requests from here on.
+     */
+    suspend fun setPace(sessionId: Long, pace: String) {
+        val new = Pace.normalize(pace)
+        val session = dao.sessionOnce(sessionId) ?: return
+        if (Pace.normalize(session.pace) == new) return
+        dao.setPace(sessionId, new)
+        if (new == Pace.LIVE && session.status == SessionStatus.ACTIVE) {
+            scope.launch { sync(sessionId, force = false) }
+        } else {
+            pending?.cancel(); retry?.cancel(); speechBatch?.cancel()
+        }
+    }
+
+    private suspend fun isLive(sessionId: Long) = Pace.normalize(dao.sessionOnce(sessionId)?.pace.orEmpty()) == Pace.LIVE
+
+    /** Saves a typed or pasted note and, in a Live meeting, schedules a sync shortly after, so quick bursts batch up. */
     suspend fun addNote(sessionId: Long, text: String) {
         val clean = text.trim()
         if (clean.isEmpty()) return
@@ -115,12 +145,16 @@ class MeetingEngine(
         }
     }
 
-    /** Saves transcribed speech (one line per speaker turn) and syncs right away. Returns the saved rows' ids. */
+    /**
+     * Saves transcribed speech (one line per speaker turn). In a Live meeting the cues sync right
+     * away; at the other paces the lines wait until the user asks. Returns the saved rows' ids.
+     */
     suspend fun addTranscript(sessionId: Long, lines: List<String>): List<Long> {
         val clean = lines.map { it.trim() }.filter { it.isNotEmpty() }
         if (clean.isEmpty()) return emptyList()
         val t = now()
         val ids = clean.map { dao.insertSegment(TranscriptSegment(sessionId = sessionId, text = it, source = SOURCE_AUDIO, createdAt = t)) }
+        if (!isLive(sessionId)) return ids
         scope.launch { sync(sessionId, force = false) }
         if (t - lastReviewAt >= reviewIntervalMs) {
             lastReviewAt = t
@@ -258,7 +292,8 @@ class MeetingEngine(
     /**
      * Asks the agent to re-read who said what, using the flow of the conversation and the user's
      * corrections, and applies the speaker fixes it is confident about. Runs after each correction
-     * (over the whole meeting) and about once a minute while new speech arrives (over recent lines).
+     * (over the whole meeting, at any pace) and, in a Live meeting, about once a minute while new
+     * speech arrives (over recent lines).
      * Failures are silent: the labels simply stay as they are.
      */
     suspend fun reviewSpeakers(sessionId: Long, wide: Boolean) {
@@ -278,7 +313,7 @@ class MeetingEngine(
                 val review = Agent.parseReview(
                     metered(sessionId) {
                         provider.structured(
-                            model(),
+                            model(ModelJob.NAMES),
                             Agent.reviewSystemPrompt(dao.aboutMeOnce(), session.vibe, session.briefMarkdown),
                             Agent.reviewUserMessage(corrections, window, omitted = window.size < spoken.size),
                             Agent.reviewSchema,
@@ -315,7 +350,7 @@ class MeetingEngine(
         }
     }
 
-    /** The Refresh button: sync now, even if nothing new came in. */
+    /** The Refresh button: sync now, even if nothing new came in. Works at any pace. */
     fun refresh(sessionId: Long) {
         pending?.cancel()
         scope.launch { sync(sessionId, force = true) }
@@ -324,61 +359,99 @@ class MeetingEngine(
     /** Called when the network comes back. Only acts if a sync was waiting on it. */
     fun onNetworkAvailable(sessionId: Long) {
         if (_state.value.banner?.kind == BannerKind.OFFLINE) {
-            scope.launch { sync(sessionId, force = false) }
+            // A sync only fails offline after it was wanted, so this one is wanted at any pace.
+            scope.launch { sync(sessionId, force = false, asked = true) }
         }
     }
 
     fun clearBanner() = _state.update { it.copy(banner = null) }
 
-    suspend fun sync(sessionId: Long, force: Boolean, finalPass: Boolean = false) {
+    /**
+     * Sends what the AI has not read yet and applies its answer. Returns the error when it failed.
+     *
+     * [asked] is true when the user wanted this one (Refresh, Finish, a retry of either). Automatic
+     * syncs run only in a Live meeting; an asked one runs at any pace and covers the lines that
+     * were waiting when it started. A long stretch, such as an hour of an on-demand meeting, goes
+     * in parts of at most [MAX_SYNC_CHARS], so no single request is slow or oversized.
+     */
+    suspend fun sync(sessionId: Long, force: Boolean, finalPass: Boolean = false, asked: Boolean = force || finalPass): AiError? {
         syncLock.withLock {
             retry?.cancel()
             // Loop so notes that arrive while a request is in flight get their own sync right after.
             var first = true
+            var target: Set<Long>? = null
+            var part = 0
+            var parts = 0
             while (true) {
-                val session = dao.sessionOnce(sessionId) ?: return
+                val session = dao.sessionOnce(sessionId) ?: return null
+                val live = Pace.normalize(session.pace) == Pace.LIVE
                 val segments = dao.transcriptOnce(sessionId)
-                val fresh = segments.filter { !it.isSynced }
+                var fresh = segments.filter { !it.isSynced }
+                if (!live) {
+                    if (!asked) return null
+                    // Only what was waiting when the user asked; later lines wait for the next ask.
+                    val ids = target ?: fresh.map { it.id }.toSet().also { target = it }
+                    fresh = fresh.filter { it.id in ids }
+                }
                 val wanted = fresh.isNotEmpty() || (first && force && segments.isNotEmpty())
-                if (!wanted) return
+                if (!wanted) return null
+                if (first) parts = partsOf(fresh)
                 first = false
+                part++
 
-                _state.update { it.copy(syncing = true) }
+                val batch = firstPart(fresh)
+                val moreFollows = batch.size < fresh.size
+                _state.update { it.copy(syncing = true, catchUp = if (parts > 1) "part ${part.coerceAtMost(parts)} of $parts" else null) }
                 try {
                     val update = metered(sessionId) {
                         provider.sync(
-                            model(),
+                            // The frequent automatic cue update can run on a lighter model than something the user asked for.
+                            model(if (finalPass || !live) ModelJob.ASKED else ModelJob.CUES),
                             Strategist.systemPrompt(dao.aboutMeOnce(), session.vibe, session.briefMarkdown),
                             Strategist.syncUserMessage(
                                 ledger = dao.ledgerOnce(sessionId),
                                 signals = dao.signalsOnce(sessionId),
                                 synced = segments.filter { it.isSynced },
-                                fresh = fresh,
+                                fresh = batch,
                                 isFinalPass = finalPass,
                                 notes = notes(sessionId),
+                                moreFollows = moreFollows,
+                                onRequest = !live,
                             ),
                         )
                     }
                     apply(sessionId, update)
-                    if (fresh.isNotEmpty()) dao.markSynced(fresh.map { it.id })
-                    _state.update { it.copy(syncing = false, banner = null, lastSyncAt = now()) }
+                    if (batch.isNotEmpty()) dao.markSynced(batch.map { it.id })
+                    _state.update { it.copy(syncing = false, banner = null, lastSyncAt = now(), catchUp = null) }
                 } catch (e: AiError) {
-                    _state.update { it.copy(syncing = false, banner = bannerFor(e)) }
+                    _state.update { it.copy(syncing = false, banner = bannerFor(e), catchUp = null) }
                     if (e is AiError.RateLimited && !finalPass) scheduleRetry(sessionId, e.retryAfterSeconds)
-                    return
+                    return e
                 } catch (e: kotlinx.coroutines.CancellationException) {
-                    _state.update { it.copy(syncing = false) }
+                    _state.update { it.copy(syncing = false, catchUp = null) }
                     throw e
                 }
             }
         }
     }
 
+    /**
+     * After a meeting has ended: has the AI read whatever it has not read yet and brings the
+     * ledger up to date. For an on-demand meeting whose wrap-up was skipped or cut short, and for
+     * any meeting whose last check failed. The error comes back to the caller instead of a banner.
+     */
+    suspend fun wrapUp(sessionId: Long): Result<Unit> {
+        val error = sync(sessionId, force = false, finalPass = true, asked = true) ?: return Result.success(Unit)
+        clearBanner()
+        return Result.failure(error)
+    }
+
     private fun scheduleRetry(sessionId: Long, seconds: Int) {
         retry?.cancel()
         retry = scope.launch {
             delay(seconds * 1000L)
-            scope.launch { sync(sessionId, force = false) }
+            // The sync that hit the limit was wanted, so its retry is too, at any pace.
+            scope.launch { sync(sessionId, force = false, asked = true) }
         }
     }
 
@@ -449,7 +522,7 @@ class MeetingEngine(
             val reply = Agent.parseReply(
                 metered(sessionId) {
                     provider.structured(
-                        model(),
+                        model(ModelJob.ASKED),
                         Agent.chatSystemPrompt(dao.aboutMeOnce(), session.vibe, session.briefMarkdown),
                         Agent.chatUserMessage(dao.ledgerOnce(sessionId), signals, notes(sessionId), dao.transcriptOnce(sessionId), question),
                         Agent.replySchema,
@@ -490,16 +563,29 @@ class MeetingEngine(
 
     /**
      * Ends the meeting. Tries one last ledger reconciliation, but never lets a slow or failing AI
-     * call hold the meeting open: after the time limit the meeting is closed with what it has.
+     * call hold the meeting open: after the time limit, or [finishNow], the meeting is closed with
+     * what it has, and its summary offers to finish the wrap-up. An on-demand meeting gets longer,
+     * because its wrap-up reads everything since the user last asked. Record only asks nothing.
      */
     suspend fun finish(sessionId: Long) {
         pending?.cancel()
         retry?.cancel()
         speechBatch?.cancel()
         reviewJob?.cancel()
+        val pace = Pace.normalize(dao.sessionOnce(sessionId)?.pace.orEmpty())
         val hasTranscript = dao.transcriptOnce(sessionId).isNotEmpty()
-        if (hasTranscript) {
-            withTimeoutOrNull(FINISH_TIMEOUT_MS) { sync(sessionId, force = true, finalPass = true) }
+        if (hasTranscript && pace != Pace.RECORD_ONLY) {
+            val skip = CompletableDeferred<Unit>().also { skipWrapUp = it }
+            withTimeoutOrNull(if (pace == Pace.LIVE) FINISH_TIMEOUT_MS else WRAP_UP_TIMEOUT_MS) {
+                coroutineScope {
+                    val job = launch { sync(sessionId, force = true, finalPass = true) }
+                    select<Unit> {
+                        job.onJoin {}
+                        skip.onAwait { job.cancel() }
+                    }
+                }
+            }
+            skipWrapUp = null
         }
         dao.sessionOnce(sessionId)?.let {
             dao.updateSession(it.copy(status = SessionStatus.COMPLETED, endedAt = now()))
@@ -507,6 +593,9 @@ class MeetingEngine(
         renamed.clear()
         _state.update { EngineState() }
     }
+
+    /** Stops waiting for the wrap-up at Finish. What it has written so far is kept. */
+    fun finishNow() { skipWrapUp?.complete(Unit) }
 
     private fun bannerFor(e: AiError): Banner = when (e) {
         is AiError.MissingKey -> Banner(BannerKind.MISSING_KEY, "Add your ${e.provider} API key in Settings to get live cues. Your notes are being saved.")
@@ -539,6 +628,30 @@ class MeetingEngine(
         }
 
         const val FINISH_TIMEOUT_MS = 25_000L
+        /** How long Finish waits for the wrap-up of a meeting that was not Live. The user can skip the wait. */
+        const val WRAP_UP_TIMEOUT_MS = 180_000L
+        /** The most new transcript sent in one request: about half an hour of talk. */
+        const val MAX_SYNC_CHARS = 30_000
+
+        /** The first lines of [fresh] that fit in one request. Always at least one line when there is any. */
+        fun firstPart(fresh: List<TranscriptSegment>, maxChars: Int = MAX_SYNC_CHARS): List<TranscriptSegment> {
+            var chars = 0
+            val out = ArrayList<TranscriptSegment>()
+            for (seg in fresh) {
+                if (out.isNotEmpty() && chars + seg.text.length > maxChars) break
+                out += seg
+                chars += seg.text.length + 1
+            }
+            return out
+        }
+
+        /** How many requests [fresh] takes. */
+        fun partsOf(fresh: List<TranscriptSegment>, maxChars: Int = MAX_SYNC_CHARS): Int {
+            var rest = fresh
+            var n = 0
+            while (rest.isNotEmpty()) { rest = rest.drop(firstPart(rest, maxChars).size); n++ }
+            return n.coerceAtLeast(1)
+        }
         const val SOURCE_AUDIO = "AUDIO"
         const val SOURCE_SPEECH = "SPEECH"
         const val SOURCE_CORRECTION = "CORRECTION"

@@ -21,6 +21,8 @@ import app.quickcue.audio.RecordingSaver
 import app.quickcue.audio.SaveState
 import app.quickcue.audio.Wav
 import app.quickcue.data.MeetingSession
+import app.quickcue.data.Pace
+import app.quickcue.data.SessionStatus
 import app.quickcue.data.Settings
 import kotlinx.coroutines.delay
 import android.content.ClipboardManager
@@ -145,7 +147,7 @@ fun SummaryScreen(app: QuickCueApp, sessionId: Long, onBack: () -> Unit) {
                         style = MaterialTheme.typography.titleLarge,
                     )
                     Text(
-                        "${Vibe.label(s.vibe)} · ${Export.duration(s)}",
+                        "${Vibe.label(s.vibe)} · ${Export.duration(s)}" + Export.paceNote(s),
                         style = MonoLabel,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -155,6 +157,11 @@ fun SummaryScreen(app: QuickCueApp, sessionId: Long, onBack: () -> Unit) {
                 }
 
                 if (audio != null) RecordingCard(app, s, audio, settings)
+
+                // Lines Claude never read: an on-demand meeting whose wrap-up was skipped or cut short,
+                // a last check that failed, or notes typed during Record only.
+                val unread = transcript.count { !it.isSynced && it.source != MeetingEngine.SOURCE_CORRECTION }
+                if (s.status == SessionStatus.COMPLETED && unread > 0) WrapUpCard(app, s, unread)
 
                 autoStopped?.takeIf { it.first == sessionId }?.let { (_, reason) ->
                     SectionCard(Modifier.fillMaxWidth()) {
@@ -351,6 +358,43 @@ fun SummaryScreen(app: QuickCueApp, sessionId: Long, onBack: () -> Unit) {
     }
 }
 
+/** Offers to have Claude read what it has not read yet, after the meeting. Nothing runs until the user taps. */
+@Composable
+private fun WrapUpCard(app: QuickCueApp, s: MeetingSession, unread: Int) {
+    val engine by app.engine.state.collectAsStateWithLifecycle()
+    var running by rememberSaveable { mutableStateOf(false) }
+    var error by rememberSaveable { mutableStateOf<String?>(null) }
+    SectionCard(Modifier.fillMaxWidth()) {
+        Text("Wrap-up", style = MaterialTheme.typography.titleMedium, color = LocalSignals.current.ask)
+        Text(
+            "Claude has not read $unread ${if (unread == 1) "line" else "lines"} of this meeting" +
+                (if (Pace.normalize(s.pace) == Pace.LIVE) "" else ", which ran ${Pace.label(s.pace).lowercase()}") +
+                ", so the lists below may be incomplete.",
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        error?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error) }
+        Spacer(Modifier.height(8.dp))
+        if (running) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                Spacer(Modifier.width(12.dp))
+                Text("Reading" + (engine.catchUp?.let { " ($it)" } ?: "") + "\u2026", style = MaterialTheme.typography.bodyMedium)
+            }
+        } else {
+            OutlinedButton(onClick = {
+                running = true
+                error = null
+                // On the app's scope: it carries on if this screen is closed, and what is read stays read.
+                app.scope.launch {
+                    app.engine.wrapUp(s.id).onFailure { error = it.message ?: "The wrap-up could not be written. Try again." }
+                    running = false
+                }
+            }) { Text("Run wrap-up") }
+        }
+    }
+}
+
 /**
  * The meeting's recording: listen to it, copy it to the user's folder under a name they choose,
  * or hand it to another app. Works for any meeting that still has its recording, however old.
@@ -412,7 +456,10 @@ private fun RecordingCard(app: QuickCueApp, s: MeetingSession, audio: File, sett
                             val send = Intent(Intent.ACTION_SEND)
                                 .setType(if (file.extension.equals("wav", true)) RecordingSaver.WAV_MIME else RecordingSaver.M4A_MIME)
                                 .putExtra(Intent.EXTRA_STREAM, uri)
-                                .putExtra(Intent.EXTRA_SUBJECT, file.nameWithoutExtension)
+                                // With its ending: an app that names the upload from the subject or title (Drive does)
+                                // must not end up with a file that has no ".m4a".
+                                .putExtra(Intent.EXTRA_SUBJECT, file.name)
+                                .putExtra(Intent.EXTRA_TITLE, file.name)
                                 .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                             // The chooser passes the read permission on only when the file is also set as clip data.
                             send.clipData = ClipData.newRawUri(file.name, uri)

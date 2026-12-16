@@ -57,6 +57,41 @@ object Vibe {
     }
 }
 
+/**
+ * How much of the AI runs while a meeting is recorded. Stored on the session as pace, and
+ * switchable while the meeting runs. The recording itself is the same at every pace.
+ */
+object Pace {
+    /** Transcribes as it goes, and Claude updates the cues after every piece of audio. */
+    const val LIVE = "LIVE"
+    /** Transcribes in longer pieces. Claude runs only when the user asks, and once at the end. */
+    const val ON_DEMAND = "ON_DEMAND"
+    /** Only the recording. Nothing is sent to Gemini or Claude. */
+    const val RECORD_ONLY = "RECORD_ONLY"
+
+    val all = listOf(LIVE, ON_DEMAND, RECORD_ONLY)
+
+    fun normalize(p: String) = if (p in all) p else LIVE
+    fun label(p: String) = when (normalize(p)) {
+        ON_DEMAND -> "On demand"
+        RECORD_ONLY -> "Record only"
+        else -> "Live"
+    }
+    /** For the narrow bar at the top of a running meeting. */
+    fun code(p: String) = when (normalize(p)) {
+        ON_DEMAND -> "ON DEMAND"
+        RECORD_ONLY -> "REC ONLY"
+        else -> "LIVE"
+    }
+    fun blurb(p: String) = when (normalize(p)) {
+        ON_DEMAND -> "Records and transcribes in longer pieces. Claude runs only when you tap refresh or ask in Chat, and once to wrap up at Finish. A fraction of the cost of Live."
+        RECORD_ONLY -> "Just the recording and its copy in your folder. Nothing is sent to Gemini or Claude, so there is no transcript and no cost."
+        else -> "Cues update after every piece of audio. The most help and the most Claude requests."
+    }
+    /** A note to self rarely needs live cues; a meeting usually does. The user can change it before or after starting. */
+    fun defaultFor(vibe: String) = if (Vibe.normalize(vibe) == Vibe.PERSONAL) ON_DEMAND else LIVE
+}
+
 object SessionStatus {
     const val ACTIVE = "ACTIVE"
     const val COMPLETED = "COMPLETED"
@@ -112,6 +147,8 @@ data class MeetingSession(
     @ColumnInfo(defaultValue = "") val recordingName: String = "",
     /** Where the copy for the user went, such as "Recordings/QuickCue/2026-05-04_1530.m4a". Empty when not copied yet. */
     @ColumnInfo(defaultValue = "") val recordingSavedAs: String = "",
+    /** One of [Pace]. Meetings from before paces existed read as Live, which is how they ran. */
+    @ColumnInfo(defaultValue = "LIVE") val pace: String = Pace.LIVE,
 )
 
 @Entity(indices = [Index("sessionId"), Index(value = ["sessionId", "stableKey"], unique = true)])
@@ -222,6 +259,9 @@ interface QuickCueDao {
     @Query("UPDATE MeetingSession SET recordingName = :name, recordingSavedAs = :savedAs WHERE id = :id")
     suspend fun setRecordingSaved(id: Long, name: String, savedAs: String)
 
+    @Query("UPDATE MeetingSession SET pace = :pace WHERE id = :id")
+    suspend fun setPace(id: Long, pace: String)
+
     // Ledger
     @Query("SELECT * FROM LiveTruthItem WHERE sessionId = :sessionId ORDER BY id")
     fun ledger(sessionId: Long): Flow<List<LiveTruthItem>>
@@ -302,7 +342,7 @@ interface QuickCueDao {
         AboutMeProfile::class, MeetingSession::class, LiveTruthItem::class,
         SignalItem::class, TranscriptSegment::class, PrivateQaEntry::class, ApiUsage::class,
     ],
-    version = 4,
+    version = 5,
     exportSchema = true,
 )
 abstract class QuickCueDb : RoomDatabase() {
@@ -336,5 +376,14 @@ abstract class QuickCueDb : RoomDatabase() {
                 db.execSQL("ALTER TABLE MeetingSession ADD COLUMN recordingSavedAs TEXT NOT NULL DEFAULT ''")
             }
         }
+
+        /** Adds the pace. Every earlier meeting ran Live. */
+        val MIGRATION_4_5 = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE MeetingSession ADD COLUMN pace TEXT NOT NULL DEFAULT 'LIVE'")
+            }
+        }
+
+        val MIGRATIONS = arrayOf(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
     }
 }

@@ -51,7 +51,9 @@ import androidx.compose.ui.unit.dp
 import app.quickcue.QuickCueApp
 import app.quickcue.ai.AiError
 import app.quickcue.audio.DeviceFolder
+import app.quickcue.audio.Listener
 import app.quickcue.audio.RecordingSaver
+import app.quickcue.data.ClaudeRouting
 import app.quickcue.data.Settings
 import kotlinx.coroutines.launch
 
@@ -85,7 +87,7 @@ fun SettingsScreen(app: QuickCueApp, settings: Settings, onBack: () -> Unit) {
             Column(Modifier.widthIn(max = 640.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
                 ProviderCard(
                     name = "Claude",
-                    role = "Writes your live cues and answers private questions.",
+                    role = "Writes your cues, answers private questions and keeps speaker names right.",
                     keyHelp = "Get a key at console.anthropic.com under API keys.",
                     keyHint = "sk-ant-…",
                     hasKey = settings.hasClaudeKey,
@@ -93,7 +95,15 @@ fun SettingsScreen(app: QuickCueApp, settings: Settings, onBack: () -> Unit) {
                     models = CLAUDE_MODELS,
                     onSaveKey = { app.scope.launch { app.prefs.setClaudeKey(it) } },
                     onModel = { app.prefs.setClaudeModel(it) },
-                    onTest = { app.claude.test(it) },
+                    onTest = { model ->
+                        if (settings.claudeRouting == ClaudeRouting.SMART) {
+                            // Smart picks use three models, so the key is checked against each.
+                            ClaudeRouting.smartModels.forEach { app.claude.test(it) }
+                            "3 models"
+                        } else app.claude.test(model)
+                    },
+                    smart = settings.claudeRouting == ClaudeRouting.SMART,
+                    onSmart = { on -> app.scope.launch { app.prefs.setClaudeRouting(if (on) ClaudeRouting.SMART else ClaudeRouting.SINGLE) } },
                 )
 
                 ProviderCard(
@@ -140,7 +150,7 @@ fun SettingsScreen(app: QuickCueApp, settings: Settings, onBack: () -> Unit) {
                         }
                     }
                     Text(
-                        "Each piece ends at a natural pause near this length. Shorter means fresher cues and more requests. Silent stretches are never sent.",
+                        "For a Live meeting. Each piece ends at a natural pause near this length. Shorter means fresher cues and more requests. Silent stretches are never sent. An on-demand meeting uses longer pieces, about ${Listener.ON_DEMAND_SECONDS} seconds, which costs less.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -149,7 +159,7 @@ fun SettingsScreen(app: QuickCueApp, settings: Settings, onBack: () -> Unit) {
                         Column(Modifier.weight(1f)) {
                             Text("Smart speaker names", style = MaterialTheme.typography.titleSmall)
                             Text(
-                                "Claude re-reads who said what about once a minute and after each of your corrections, using the flow of the conversation. Uses extra Claude requests.",
+                                "Claude re-reads who said what after each of your corrections and, in a Live meeting, about once a minute, using the flow of the conversation. Uses extra Claude requests.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -181,14 +191,21 @@ fun SettingsScreen(app: QuickCueApp, settings: Settings, onBack: () -> Unit) {
                     }
                     Spacer(Modifier.height(8.dp))
                     Text("Longest meeting", style = MaterialTheme.typography.titleSmall)
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        listOf(120 to "2 h", 180 to "3 h", 240 to "4 h").forEach { (minutes, label) ->
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf(120 to "2 h", 180 to "3 h", 240 to "4 h", 360 to "6 h", 480 to "8 h").forEach { (minutes, label) ->
                             FilterChip(
                                 selected = settings.autoStopMaxMin == minutes,
                                 onClick = { app.scope.launch { app.prefs.setAutoStopMax(minutes) } },
                                 label = { Text(label) },
                             )
                         }
+                    }
+                    if (settings.autoStopMaxMin > 240) {
+                        Text(
+                            "A long recording takes space while it runs: about 115 MB an hour inside QuickCue, plus the copy in your folder.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
                     }
                 }
 
@@ -239,6 +256,9 @@ private fun ProviderCard(
     onSaveKey: (String) -> Unit,
     onModel: suspend (String) -> Unit,
     onTest: suspend (String) -> String,
+    /** Null for a provider with one model. Otherwise whether each job picks its own model. */
+    smart: Boolean? = null,
+    onSmart: (Boolean) -> Unit = {},
     extra: @Composable ColumnScope.() -> Unit = {},
 ) {
     val scope = rememberCoroutineScope()
@@ -290,26 +310,44 @@ private fun ProviderCard(
         }
 
         Spacer(Modifier.height(20.dp))
-        Text("Model", style = MaterialTheme.typography.titleSmall)
-        Spacer(Modifier.height(4.dp))
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            models.forEach { (id, label) ->
-                FilterChip(
-                    selected = modelInput.trim() == id,
-                    onClick = { modelInput = id; test = TestState.Idle },
-                    label = { Text(label) },
+        if (smart != null) {
+            Text("Model picks", style = MaterialTheme.typography.titleSmall)
+            Spacer(Modifier.height(4.dp))
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FilterChip(selected = smart, onClick = { test = TestState.Idle; onSmart(true) }, label = { Text("Smart \u00b7 a model per job") })
+                FilterChip(selected = !smart, onClick = { test = TestState.Idle; onSmart(false) }, label = { Text("One model") })
+            }
+            if (smart) {
+                Text(
+                    "Speaker names run on Haiku 5.5. Live cues run on Sonnet 5.5. What you ask for runs on Opus 5.5: Chat, an on-demand refresh and the wrap-up at Finish. About half the cost of Opus for everything, and the summary shows what each model used.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
         }
-        Spacer(Modifier.height(4.dp))
-        OutlinedTextField(
-            value = modelInput,
-            onValueChange = { modelInput = it; test = TestState.Idle },
-            label = { Text("$name model ID") },
-            singleLine = true,
-            keyboardOptions = KeyboardOptions(autoCorrectEnabled = false),
-            modifier = Modifier.fillMaxWidth(),
-        )
+        if (smart != true) {
+            if (smart != null) Spacer(Modifier.height(12.dp))
+            Text("Model", style = MaterialTheme.typography.titleSmall)
+            Spacer(Modifier.height(4.dp))
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                models.forEach { (id, label) ->
+                    FilterChip(
+                        selected = modelInput.trim() == id,
+                        onClick = { modelInput = id; test = TestState.Idle },
+                        label = { Text(label) },
+                    )
+                }
+            }
+            Spacer(Modifier.height(4.dp))
+            OutlinedTextField(
+                value = modelInput,
+                onValueChange = { modelInput = it; test = TestState.Idle },
+                label = { Text("$name model ID") },
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(autoCorrectEnabled = false),
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
         extra()
 
         Spacer(Modifier.height(12.dp))
@@ -320,7 +358,7 @@ private fun ProviderCard(
                     test = TestState.Running
                     scope.launch {
                         test = try {
-                            onModel(modelInput)
+                            if (smart != true) onModel(modelInput)
                             TestState.Ok(onTest(modelInput.trim()))
                         } catch (e: AiError) {
                             TestState.Failed(e.message ?: "Something went wrong.")

@@ -7,17 +7,37 @@ import kotlin.math.min
  * Decides where to cut the recording into pieces for transcription, one loudness reading at a time.
  *
  * A piece ends at the first quiet moment after [minFrames], so words are not cut in half, at
- * [maxFrames] if nobody pauses, or early when speech is followed by three seconds of quiet. A piece with almost no speech is marked silent so it is never sent
+ * [maxFrames] if nobody pauses, or early when speech is followed by a long quiet (three seconds by
+ * default). A piece with almost no speech is marked silent so it is never sent
  * (quiet stretches would cost money and invite made-up text).
  *
  * "Quiet" and "speech" are judged against a noise floor that follows the room, because a fixed
  * threshold that suits a silent office fails next to a fan.
  */
 class ChunkCutter(
-    private val minFrames: Int,
-    private val maxFrames: Int,
+    minFrames: Int,
+    maxFrames: Int,
     private val minSpeechFrames: Int = 5,
+    /** This much quiet after speech ends the piece early, before [minFrames]. */
+    longPauseFrames: Int = LONG_PAUSE_FRAMES,
 ) {
+    var minFrames = minFrames
+        private set
+    var maxFrames = maxFrames
+        private set
+    var longPauseFrames = longPauseFrames
+        private set
+
+    /**
+     * Changes the piece length while recording, for a switch of pace mid-meeting. The piece being
+     * recorded simply ends by the new rule: a shorter window may end it at the next pause.
+     */
+    fun resize(minFrames: Int, maxFrames: Int, longPauseFrames: Int = LONG_PAUSE_FRAMES) {
+        this.minFrames = minFrames
+        this.maxFrames = maxFrames
+        this.longPauseFrames = longPauseFrames
+    }
+
     enum class Decision { CONTINUE, CUT_SEND, CUT_SILENT }
 
     private var floor = INITIAL_FLOOR
@@ -48,7 +68,7 @@ class ChunkCutter(
         val pauseNeeded = if (frames < (minFrames + maxFrames) / 2) SENTENCE_PAUSE_FRAMES else PAUSE_FRAMES
         val atPause = frames >= minFrames && quietRun >= pauseNeeded
         // Someone spoke and the room then went quiet: send now rather than wait for the minimum length.
-        val wentQuiet = speechFrames >= minSpeechFrames && quietRun >= LONG_PAUSE_FRAMES
+        val wentQuiet = speechFrames >= minSpeechFrames && quietRun >= longPauseFrames
         if (!atPause && !wentQuiet && frames < maxFrames) return Decision.CONTINUE
         val decision = if (speechFrames >= minSpeechFrames) Decision.CUT_SEND else Decision.CUT_SILENT
         frames = 0; speechFrames = 0; quietRun = 0

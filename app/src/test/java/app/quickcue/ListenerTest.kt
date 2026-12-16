@@ -14,6 +14,7 @@ import app.quickcue.audio.Listener
 import app.quickcue.audio.Pcm
 import app.quickcue.audio.Wav
 import app.quickcue.data.CaptureMode
+import app.quickcue.data.Pace
 import app.quickcue.data.Vibe
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -275,6 +276,101 @@ class ListenerTest {
         limits = AutoStop(maxMs = 300)
         assertTrue(withTimeout(15_000) { stopped.await() }.contains("limit"))
         listener.stop(drainMs = 0)
+    }
+
+    /**
+     * A microphone someone keeps talking into, with a short breath every 3 seconds, running
+     * [frameSleepMs] ms per 100 ms of audio (so 5 is twenty times faster than real time).
+     */
+    private fun talkingMic(frameSleepMs: Long) {
+        var phase = 0.0
+        var frame = 0
+        ShadowAudioRecord.setSource(
+            object : ShadowAudioRecord.AudioRecordSource {
+                override fun readInByteArray(audioData: ByteArray, offsetInBytes: Int, sizeInBytes: Int, blocking: Boolean): Int {
+                    Thread.sleep(frameSleepMs)
+                    val loud = frame++ % 30 != 29
+                    val out = ByteBuffer.wrap(audioData, offsetInBytes, sizeInBytes).order(ByteOrder.LITTLE_ENDIAN)
+                    repeat(sizeInBytes / 2) {
+                        phase += 0.2
+                        out.putShort(((if (loud) 6000 else 40) * sin(phase)).toInt().toShort())
+                    }
+                    return sizeInBytes
+                }
+            }
+        )
+    }
+
+    private fun recordedSeconds(id: Long, listener: Listener) =
+        (listener.recordingFile(id).length() - Wav.HEADER_BYTES) / Pcm.BYTES_PER_SECOND
+
+    @Test
+    fun recordOnlyKeepsTheWholeRecordingSendsNothingAndCanBeSwitchedToLive() = runBlocking {
+        shadowOf(context).grantPermissions(Manifest.permission.RECORD_AUDIO)
+        talkingMic(frameSleepMs = 2)
+        val transcriber = FakeTranscriber()
+        val engine = MeetingEngine(dao, noAi, { "m" }, scope)
+        val listener = Listener(context, dao, engine, transcriber, chunkSeconds = { 25 }, scope = scope)
+        val id = engine.startSession(Vibe.AUTO, "", CaptureMode.CHUNK, Pace.RECORD_ONLY)
+        stateForDebug = { "${listener.state.value} recorded=${recordedSeconds(id, listener)} requests=${transcriber.requests.size}" }
+        listener.start(id, CaptureMode.CHUNK)
+        assertTrue(listener.state.value.recording)
+
+        // 70 s of talk: at the Live pace two pieces would have gone out by now.
+        waitUntil("70 s recorded") { recordedSeconds(id, listener) >= 70 }
+        assertTrue(transcriber.requests.isEmpty())
+        assertEquals(0, listener.state.value.backlog)
+        assertTrue(dao.segments.isEmpty())
+        // The file's header is kept current while recording, so it plays to within seconds of now even if the app is killed.
+        val header = ByteBuffer.wrap(listener.recordingFile(id).readBytes(), 0, 44).order(ByteOrder.LITTLE_ENDIAN)
+        assertTrue("header says ${header.getInt(40) / Pcm.BYTES_PER_SECOND} s", header.getInt(40) >= 60 * Pcm.BYTES_PER_SECOND)
+
+        // Switching the pace never stops the recording. Transcription starts with the piece being recorded now.
+        engine.setPace(id, Pace.LIVE)
+        listener.setPace(id, Pace.LIVE)
+        waitUntil("the first piece after the switch") { dao.segments.isNotEmpty() }
+        assertTrue(listener.state.value.recording)
+        // One Live piece (nobody paused, so the 30 s maximum), not the 70 s recorded before the switch.
+        assertEquals(Wav.HEADER_BYTES + 300 * Pcm.FRAME_BYTES, transcriber.requests.first().newAudioWav.size)
+        listener.stop(drainMs = 0)
+        assertTrue("recorded ${recordedSeconds(id, listener)} s", recordedSeconds(id, listener) >= 70)
+    }
+
+    @Test
+    fun onDemandSendsLongPiecesAndCatchUpFetchesTheLastAudioAtOnce() = runBlocking {
+        shadowOf(context).grantPermissions(Manifest.permission.RECORD_AUDIO)
+        talkingMic(frameSleepMs = 5)
+        val transcriber = FakeTranscriber()
+        val engine = MeetingEngine(dao, noAi, { "m" }, scope)
+        val listener = Listener(context, dao, engine, transcriber, chunkSeconds = { 25 }, scope = scope)
+        val id = engine.startSession(Vibe.PERSONAL, "", CaptureMode.CHUNK, Pace.ON_DEMAND)
+        stateForDebug = { "${listener.state.value} recorded=${recordedSeconds(id, listener)} requests=${transcriber.requests.size}" }
+        listener.start(id, CaptureMode.CHUNK)
+
+        // The user asks something 20 s in. The audio so far goes out at once, not when the long piece fills.
+        waitUntil("20 s recorded") { recordedSeconds(id, listener) >= 20 }
+        assertTrue(listener.catchUp(id))
+        assertEquals(0, listener.state.value.backlog)
+        assertEquals(listOf("Dana: piece 1"), dao.segments.map { it.text })      // in the transcript before the AI is asked
+        val first = transcriber.requests.single().newAudioWav.size
+        assertTrue("first piece was $first bytes", first >= Wav.HEADER_BYTES + 200 * Pcm.FRAME_BYTES && first < Wav.HEADER_BYTES + 850 * Pcm.FRAME_BYTES)
+
+        // Left alone, the next piece is a long one: nobody pauses, so it ends at the 95 s maximum.
+        waitUntil("a full on-demand piece") { transcriber.requests.size >= 2 }
+        assertEquals(Wav.HEADER_BYTES + 950 * Pcm.FRAME_BYTES, transcriber.requests[1].newAudioWav.size)
+        assertTrue(listener.state.value.recording)
+        listener.stop(drainMs = 0)
+    }
+
+    @Test
+    fun catchUpDoesNotWaitWhenThereIsNothingToWaitFor() = runBlocking {
+        val engine = MeetingEngine(dao, noAi, { "m" }, scope)
+        val listener = Listener(context, dao, engine, FakeTranscriber(), chunkSeconds = { 25 }, scope = scope)
+        // Typed notes, or a meeting the recorder is not on: nothing to transcribe, so the question goes straight out.
+        val id = engine.startSession(Vibe.PROFESSIONAL, "", CaptureMode.NOTES)
+        listener.start(id, CaptureMode.NOTES)
+        assertTrue(listener.catchUp(id, timeoutMs = 50))
+        assertTrue(listener.catchUp(id + 1, timeoutMs = 50))
     }
 
     @Test

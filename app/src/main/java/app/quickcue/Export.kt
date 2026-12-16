@@ -4,6 +4,7 @@ import app.quickcue.ai.Unclear
 import app.quickcue.data.LedgerCategory
 import app.quickcue.data.LiveTruthItem
 import app.quickcue.data.MeetingSession
+import app.quickcue.data.Pace
 import app.quickcue.data.PrivateQaEntry
 import app.quickcue.data.SignalItem
 import app.quickcue.data.SignalType
@@ -21,6 +22,10 @@ object Export {
         val s = secs % 60
         return if (h > 0) "%d:%02d:%02d".format(h, m, s) else "%02d:%02d".format(m, s)
     }
+
+    /** " · On demand" for a meeting that did not run Live, so a short ledger or a missing transcript explains itself. */
+    fun paceNote(session: MeetingSession) =
+        if (Pace.normalize(session.pace) == Pace.LIVE) "" else " \u00b7 ${Pace.label(session.pace)}"
 
     /** 3725 seconds as "1:02:05", 95 as "01:35". */
     fun clock(seconds: Long): String {
@@ -62,7 +67,7 @@ object Export {
         val date = SimpleDateFormat("EEE, MMM d yyyy, h:mm a", Locale.getDefault()).format(Date(session.startedAt))
         appendLine("# ${session.title}")
         appendLine()
-        appendLine("$date · ${duration(session)} · ${Vibe.label(session.vibe)}")
+        appendLine("$date · ${duration(session)} · ${Vibe.label(session.vibe)}${paceNote(session)}")
         coverage(session, audioSeconds)?.let { appendLine(); appendLine(it) }
         for (cat in LedgerCategory.all) {
             val items = ledger.filter { it.category == cat }

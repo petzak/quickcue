@@ -25,6 +25,7 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
@@ -115,6 +116,10 @@ fun Pill(text: String, color: Color, modifier: Modifier = Modifier) {
         text,
         style = MonoLabel,
         color = color,
+        // One line always: squeezed for room, a pill shortens with an ellipsis and never turns into a column of letters.
+        maxLines = 1,
+        softWrap = false,
+        overflow = TextOverflow.Ellipsis,
         modifier = modifier
             .background(color.copy(alpha = 0.14f), RoundedCornerShape(50))
             .padding(horizontal = 10.dp, vertical = 4.dp),

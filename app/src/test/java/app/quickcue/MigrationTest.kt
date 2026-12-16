@@ -50,7 +50,7 @@ class MigrationTest {
 
         // Room checks the upgraded tables against what this version expects and throws on any mismatch.
         val db = Room.databaseBuilder(context, QuickCueDb::class.java, name)
-            .addMigrations(QuickCueDb.MIGRATION_1_2, QuickCueDb.MIGRATION_2_3, QuickCueDb.MIGRATION_3_4).allowMainThreadQueries().build()
+            .addMigrations(*QuickCueDb.MIGRATIONS).allowMainThreadQueries().build()
         try {
             runBlocking {
                 val dao = db.dao()
@@ -90,7 +90,7 @@ class MigrationTest {
         old.close()
 
         val db = Room.databaseBuilder(context, QuickCueDb::class.java, name)
-            .addMigrations(QuickCueDb.MIGRATION_1_2, QuickCueDb.MIGRATION_2_3, QuickCueDb.MIGRATION_3_4).allowMainThreadQueries().build()
+            .addMigrations(*QuickCueDb.MIGRATIONS).allowMainThreadQueries().build()
         try {
             runBlocking {
                 val dao = db.dao()
@@ -133,7 +133,7 @@ class MigrationTest {
         old.close()
 
         val db = Room.databaseBuilder(context, QuickCueDb::class.java, name)
-            .addMigrations(QuickCueDb.MIGRATION_1_2, QuickCueDb.MIGRATION_2_3, QuickCueDb.MIGRATION_3_4).allowMainThreadQueries().build()
+            .addMigrations(*QuickCueDb.MIGRATIONS).allowMainThreadQueries().build()
         try {
             runBlocking {
                 val dao = db.dao()
@@ -149,6 +149,44 @@ class MigrationTest {
                 assertEquals("Recordings/QuickCue/Launch.m4a", after.recordingSavedAs)
                 // Nothing else on the row moved.
                 assertEquals(before.copy(recordingName = "Launch", recordingSavedAs = "Recordings/QuickCue/Launch.m4a"), after)
+            }
+        } finally {
+            db.close()
+            context.deleteDatabase(name)
+        }
+    }
+
+    @Test
+    fun aVersion4DatabaseGainsThePaceAndItsMeetingsReadAsLive() {
+        val name = "migration-test-4.db"
+        context.deleteDatabase(name)
+        val schema = Json.parseToJsonElement(File("schemas/app.quickcue.data.QuickCueDb/4.json").readText())
+            .jsonObject["database"]!!.jsonObject
+        val old = context.openOrCreateDatabase(name, Context.MODE_PRIVATE, null)
+        schema["entities"]!!.jsonArray.map { it.jsonObject }.forEach { entity ->
+            val table = entity["tableName"]!!.jsonPrimitive.content
+            old.execSQL(entity["createSql"]!!.jsonPrimitive.content.replace("\${TABLE_NAME}", table))
+            entity["indices"]?.jsonArray?.forEach {
+                old.execSQL(it.jsonObject["createSql"]!!.jsonPrimitive.content.replace("\${TABLE_NAME}", table))
+            }
+        }
+        schema["setupQueries"]!!.jsonArray.forEach { old.execSQL(it.jsonPrimitive.content) }
+        // A meeting recorded and copied out on 0.4.0, before paces existed.
+        old.execSQL("INSERT INTO MeetingSession (id, title, vibe, briefMarkdown, providerUsed, captureMode, startedAt, endedAt, status, audioFilePath, recordingName, recordingSavedAs) VALUES (7, 'Old meeting', 'PROJECT_DELIVERY', 'brief', 'CLAUDE', 'CHUNK', 1, 9, 'COMPLETED', '/data/recordings/meeting_7.wav', 'Launch', 'Recordings/QuickCue/Launch.m4a')")
+        old.version = 4
+        old.close()
+
+        val db = Room.databaseBuilder(context, QuickCueDb::class.java, name)
+            .addMigrations(*QuickCueDb.MIGRATIONS).allowMainThreadQueries().build()
+        try {
+            runBlocking {
+                val dao = db.dao()
+                val before = dao.sessionOnce(7)!!
+                assertEquals(app.quickcue.data.Pace.LIVE, before.pace)            // every earlier meeting ran Live
+                assertEquals("Recordings/QuickCue/Launch.m4a", before.recordingSavedAs)
+                dao.setPace(7, app.quickcue.data.Pace.ON_DEMAND)
+                // Only the pace moved.
+                assertEquals(before.copy(pace = app.quickcue.data.Pace.ON_DEMAND), dao.sessionOnce(7)!!)
             }
         } finally {
             db.close()
